@@ -2,20 +2,37 @@ package services
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"math"
 	"split-udhar-apis/dto"
-	"split-udhar-apis/services/storage"
-	"github.com/google/uuid"
 	"split-udhar-apis/models"
 	"split-udhar-apis/repositories"
+	"split-udhar-apis/services/storage"
 	"split-udhar-apis/utils"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
+
+const (
+	DefaultGroupTransactionsLimit = 20
+	MaxGroupTransactionsLimit     = 50
+)
+
+// InvalidGroupQueryError marks malformed pagination or filter query inputs
+// so HTTP handlers can distinguish 400 Bad Request from 404/403.
+type InvalidGroupQueryError struct {
+	Message string
+}
+
+func (e *InvalidGroupQueryError) Error() string {
+	return e.Message
+}
 
 type GroupService struct {
 	db              *gorm.DB
@@ -819,6 +836,10 @@ func (s *GroupService) UpdateGroupExpense(groupID uint, expenseID uint, userMobi
 		return errors.New("expense not found")
 	}
 
+	if expense.GroupID != groupID {
+		return errors.New("expense does not belong to this group")
+	}
+
 	if !utils.SameMobile(expense.CreatedBy, userMobile) && !utils.SameMobile(expense.PayerMobile, userMobile) && !utils.SameMobile(group.CreatedBy, userMobile) {
 		return errors.New("only the owner who added this transaction can edit it")
 	}
@@ -1169,6 +1190,272 @@ func (s *GroupService) RemoveGroupImage(ctx context.Context, groupID uint, userM
 	// 2. Delete object from storage
 	if s.storage != nil && oldKey != "" {
 		_ = s.storage.Delete(ctx, oldKey)
+	}
+
+	return nil
+}
+
+// GetGroupTransactions returns cursor-paginated, server-filtered transactions for a group
+// along with authoritative server-computed summary totals and available filter months.
+func (s *GroupService) GetGroupTransactions(
+	groupID uint,
+	userMobile string,
+	query dto.GroupTransactionsQuery,
+) (*dto.GroupTransactionsResponse, error) {
+	group, err := s.groupRepo.GetGroupMetaByID(groupID)
+	if err != nil {
+		return nil, errors.New("group not found")
+	}
+
+	if !isGroupMember(group, userMobile) {
+		return nil, errors.New("unauthorized access to group")
+	}
+
+	filter, err := buildGroupExpenseFilter(group, query)
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := s.groupRepo.GetGroupExpensesPaginated(filter)
+	if err != nil {
+		return nil, err
+	}
+
+	hasMore := len(rows) > filter.Limit
+	if hasMore {
+		rows = rows[:filter.Limit]
+	}
+
+	var nextCursor *string
+	if hasMore && len(rows) > 0 {
+		encoded := encodeGroupExpenseCursor(rows[len(rows)-1], filter.Sort)
+		nextCursor = &encoded
+	}
+
+	summary, err := s.groupRepo.GetGroupTransactionsSummary(group, userMobile, filter)
+	if err != nil {
+		return nil, err
+	}
+
+	months, err := s.groupRepo.GetGroupAvailableMonths(groupID)
+	if err != nil {
+		return nil, err
+	}
+
+	if rows == nil {
+		rows = []models.GroupExpense{}
+	}
+
+	return &dto.GroupTransactionsResponse{
+		Data:            rows,
+		NextCursor:      nextCursor,
+		HasMore:         hasMore,
+		Summary:         summary,
+		AvailableMonths: months,
+	}, nil
+}
+
+func normalizeTransactionLimit(limit int) int {
+	if limit <= 0 {
+		return DefaultGroupTransactionsLimit
+	}
+	if limit > MaxGroupTransactionsLimit {
+		return MaxGroupTransactionsLimit
+	}
+	return limit
+}
+
+func buildGroupExpenseFilter(
+	group *models.Group,
+	query dto.GroupTransactionsQuery,
+) (repositories.GroupExpensePageFilter, error) {
+	filter := repositories.GroupExpensePageFilter{
+		GroupID: group.ID,
+		Limit:   normalizeTransactionLimit(query.Limit),
+		Sort:    strings.ToLower(strings.TrimSpace(query.Sort)),
+		Kind:    strings.ToLower(strings.TrimSpace(query.Kind)),
+	}
+
+	if filter.Sort == "" {
+		filter.Sort = "newest"
+	}
+	switch filter.Sort {
+	case "newest", "oldest", "highest", "lowest":
+	default:
+		return filter, &InvalidGroupQueryError{Message: "invalid sort option"}
+	}
+
+	switch filter.Kind {
+	case "", string(models.GroupExpenseKindExpense), string(models.GroupExpenseKindSettlement):
+	default:
+		return filter, &InvalidGroupQueryError{Message: "invalid kind filter"}
+	}
+
+	if err := applyDateFilters(&filter, query); err != nil {
+		return filter, err
+	}
+
+	paidBy := strings.TrimSpace(query.PaidBy)
+	if paidBy != "" && !strings.EqualFold(paidBy, "ALL") {
+		candidates := make([]string, 0, 4)
+		seen := make(map[string]bool)
+		addCandidate := func(v string) {
+			if v != "" && !seen[v] {
+				seen[v] = true
+				candidates = append(candidates, v)
+			}
+		}
+		for _, m := range group.Members {
+			if utils.SameMobile(m.UserMobile, paidBy) {
+				addCandidate(m.UserMobile)
+			}
+		}
+		addCandidate(paidBy)
+		addCandidate(utils.NormalizeMobile(paidBy))
+		filter.PaidByMobiles = candidates
+	}
+
+	if strings.TrimSpace(query.Cursor) != "" {
+		if err := decodeGroupExpenseCursor(query.Cursor, filter.Sort, &filter); err != nil {
+			return filter, err
+		}
+	}
+
+	return filter, nil
+}
+
+func applyDateFilters(
+	filter *repositories.GroupExpensePageFilter,
+	query dto.GroupTransactionsQuery,
+) error {
+	monthStr := strings.TrimSpace(query.Month)
+	yearStr := strings.TrimSpace(query.Year)
+
+	if monthStr != "" {
+		if strings.Contains(monthStr, "-") {
+			parsed, err := time.ParseInLocation("2006-01", monthStr, time.Local)
+			if err != nil {
+				return &InvalidGroupQueryError{Message: "invalid month format; expected 1-12 or YYYY-MM"}
+			}
+			end := parsed.AddDate(0, 1, 0)
+			filter.StartTime = &parsed
+			filter.EndTime = &end
+			filter.EndInclusive = false
+		} else {
+			m, err := strconv.Atoi(monthStr)
+			if err != nil || m < 1 || m > 12 {
+				return &InvalidGroupQueryError{Message: "invalid month; expected integer between 1 and 12"}
+			}
+			yr := time.Now().In(time.Local).Year()
+			if yearStr != "" {
+				parsedYr, err := strconv.Atoi(yearStr)
+				if err != nil || parsedYr < 1970 || parsedYr > 9999 {
+					return &InvalidGroupQueryError{Message: "invalid year"}
+				}
+				yr = parsedYr
+			}
+			start := time.Date(yr, time.Month(m), 1, 0, 0, 0, 0, time.Local)
+			end := start.AddDate(0, 1, 0)
+			filter.StartTime = &start
+			filter.EndTime = &end
+			filter.EndInclusive = false
+		}
+	} else if yearStr != "" {
+		parsedYr, err := strconv.Atoi(yearStr)
+		if err != nil || parsedYr < 1970 || parsedYr > 9999 {
+			return &InvalidGroupQueryError{Message: "invalid year"}
+		}
+		start := time.Date(parsedYr, time.January, 1, 0, 0, 0, 0, time.Local)
+		end := start.AddDate(1, 0, 0)
+		filter.StartTime = &start
+		filter.EndTime = &end
+		filter.EndInclusive = false
+	}
+
+	if startStr := strings.TrimSpace(query.StartDate); startStr != "" {
+		parsed, _, err := parseFlexibleDate(startStr)
+		if err != nil {
+			return &InvalidGroupQueryError{Message: "invalid start_date; expected YYYY-MM-DD or RFC3339"}
+		}
+		filter.StartTime = &parsed
+	}
+
+	if endStr := strings.TrimSpace(query.EndDate); endStr != "" {
+		parsed, isDateOnly, err := parseFlexibleDate(endStr)
+		if err != nil {
+			return &InvalidGroupQueryError{Message: "invalid end_date; expected YYYY-MM-DD or RFC3339"}
+		}
+		if isDateOnly {
+			nextDay := parsed.AddDate(0, 0, 1)
+			filter.EndTime = &nextDay
+			filter.EndInclusive = false
+		} else {
+			filter.EndTime = &parsed
+			filter.EndInclusive = true
+		}
+	}
+
+	return nil
+}
+
+func parseFlexibleDate(raw string) (time.Time, bool, error) {
+	if t, err := time.ParseInLocation("2006-01-02", raw, time.Local); err == nil {
+		return t, true, nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t, false, nil
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t, false, nil
+	}
+	return time.Time{}, false, errors.New("unparseable date")
+}
+
+func encodeGroupExpenseCursor(exp models.GroupExpense, sortMode string) string {
+	var raw string
+	switch sortMode {
+	case "highest", "lowest":
+		raw = fmt.Sprintf("%.2f|%d", exp.Amount, exp.ID)
+	default:
+		raw = fmt.Sprintf("%s|%d", exp.CreatedAt.Format(time.RFC3339Nano), exp.ID)
+	}
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func decodeGroupExpenseCursor(
+	cursorToken string,
+	sortMode string,
+	filter *repositories.GroupExpensePageFilter,
+) error {
+	decodedBytes, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(cursorToken))
+	if err != nil {
+		return &InvalidGroupQueryError{Message: "invalid cursor encoding"}
+	}
+	parts := strings.Split(string(decodedBytes), "|")
+	if len(parts) != 2 {
+		return &InvalidGroupQueryError{Message: "invalid cursor payload"}
+	}
+
+	idVal, err := strconv.ParseUint(parts[1], 10, 64)
+	if err != nil || idVal == 0 {
+		return &InvalidGroupQueryError{Message: "invalid cursor id"}
+	}
+	filter.CursorID = uint(idVal)
+	filter.HasCursor = true
+
+	switch sortMode {
+	case "highest", "lowest":
+		amt, err := strconv.ParseFloat(parts[0], 64)
+		if err != nil {
+			return &InvalidGroupQueryError{Message: "invalid cursor amount"}
+		}
+		filter.CursorAmount = &amt
+	default:
+		ts, err := time.Parse(time.RFC3339Nano, parts[0])
+		if err != nil {
+			return &InvalidGroupQueryError{Message: "invalid cursor timestamp"}
+		}
+		filter.CursorCreatedAt = &ts
 	}
 
 	return nil

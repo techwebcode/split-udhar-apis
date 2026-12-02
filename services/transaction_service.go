@@ -16,20 +16,18 @@ import (
 )
 
 type TransactionService struct {
-	transactionRepo   *repositories.TransactionRepository
-	paymentReportRepo *repositories.PaymentReportRepository
-	userRepo          *repositories.UserRepository
-	fcmService        *FCMService
-	dispatcher        *NotificationDispatcher
+	transactionRepo *repositories.TransactionRepository
+	userRepo        *repositories.UserRepository
+	fcmService      *FCMService
+	dispatcher      *NotificationDispatcher
 }
 
 func NewTransactionService(db *gorm.DB) *TransactionService {
 	return &TransactionService{
-		transactionRepo:   repositories.NewTransactionRepository(db),
-		paymentReportRepo: repositories.NewPaymentReportRepository(db),
-		userRepo:          repositories.NewUserRepository(db),
-		fcmService:        NewFCMService(db),
-		dispatcher:        NewNotificationDispatcher(db, NewFCMService(db)),
+		transactionRepo: repositories.NewTransactionRepository(db),
+		userRepo:        repositories.NewUserRepository(db),
+		fcmService:      NewFCMService(db),
+		dispatcher:      NewNotificationDispatcher(db, NewFCMService(db)),
 	}
 }
 
@@ -117,6 +115,10 @@ func (s *TransactionService) UpdateTransaction(
 	transaction, err := s.transactionRepo.GetByID(transactionID)
 	if err != nil {
 		return err
+	}
+
+	if transaction.GroupID != nil || transaction.ExpenseType == models.ExpenseGroup {
+		return errors.New("group transactions can only be edited from group expense details")
 	}
 
 	// Only transaction creator/owner can update
@@ -222,6 +224,10 @@ func (s *TransactionService) DeleteTransaction(
 
 	if err != nil {
 		return err
+	}
+
+	if transaction.GroupID != nil || transaction.ExpenseType == models.ExpenseGroup {
+		return errors.New("group transactions can only be deleted from group expense details")
 	}
 
 	// Only transaction creator/owner can delete
@@ -419,12 +425,20 @@ func (s *TransactionService) GetTransactionHistory(
 		return nil, err
 	}
 
-	response := &dto.TransactionHistoryResponse{
-		Mobile:       contactMobile,
-		Transactions: transactions,
+	personalTxns := make([]models.Transaction, 0, len(transactions))
+	for _, transaction := range transactions {
+		if transaction.GroupID != nil || transaction.ExpenseType == models.ExpenseGroup {
+			continue
+		}
+		personalTxns = append(personalTxns, transaction)
 	}
 
-	for _, transaction := range transactions {
+	response := &dto.TransactionHistoryResponse{
+		Mobile:       contactMobile,
+		Transactions: personalTxns,
+	}
+
+	for _, transaction := range personalTxns {
 		if transaction.IsDeleted || transaction.IsArchived {
 			continue
 		}
@@ -438,17 +452,6 @@ func (s *TransactionService) GetTransactionHistory(
 	response.Balance =
 		response.TotalGiven - response.TotalReceived
 
-	if s.paymentReportRepo != nil {
-		reports, _ := s.paymentReportRepo.GetReportsBetween(userMobile, contactMobile)
-		response.PaymentReports = reports
-	}
-
-	if s.userRepo != nil {
-		if contactUser, _ := s.userRepo.GetByMobile(contactMobile); contactUser != nil {
-			response.RecipientUpiID = contactUser.UpiID
-		}
-	}
-
 	return response, nil
 }
 
@@ -456,6 +459,9 @@ func (s *TransactionService) ArchiveTransaction(id uint, userMobile string) erro
 	transaction, err := s.transactionRepo.GetByID(id)
 	if err != nil {
 		return err
+	}
+	if transaction.GroupID != nil || transaction.ExpenseType == models.ExpenseGroup {
+		return errors.New("group transactions cannot be archived from 1-to-1 history")
 	}
 	if transaction.IsDeleted {
 		return errors.New("cannot archive a deleted transaction")
@@ -486,18 +492,11 @@ func (s *TransactionService) UnarchiveTransaction(id uint, userMobile string) er
 	if err != nil {
 		return err
 	}
+	if transaction.GroupID != nil || transaction.ExpenseType == models.ExpenseGroup {
+		return errors.New("group transactions cannot be unarchived from 1-to-1 history")
+	}
 	if transaction.IsDeleted {
 		return errors.New("cannot unarchive a deleted transaction")
-	}
-
-	// If transaction belongs to a soft-deleted group, cannot unarchive directly
-	if transaction.GroupID != nil {
-		var group models.Group
-		if err := s.transactionRepo.DB.Unscoped().First(&group, *transaction.GroupID).Error; err == nil {
-			if group.DeletedAt.Valid {
-				return errors.New("cannot unarchive transaction of an archived group")
-			}
-		}
 	}
 
 	currentUser, _ := s.userRepo.GetByMobile(userMobile)

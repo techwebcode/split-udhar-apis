@@ -34,8 +34,8 @@ type Transaction struct {
 
 	ReferenceID string `gorm:"size:50;uniqueIndex" json:"reference_id"`
 
-	FromMobile string `gorm:"size:15;index;not null" json:"from_mobile"`
-	ToMobile   string `gorm:"size:15;index;not null" json:"to_mobile"`
+	FromMobile string `gorm:"size:15;index;index:idx_tx_from_group,priority:1;not null" json:"from_mobile"`
+	ToMobile   string `gorm:"size:15;index;index:idx_tx_to_group,priority:1;not null" json:"to_mobile"`
 
 	Type TransactionType `gorm:"type:varchar(10);not null" json:"type"`
 
@@ -45,9 +45,9 @@ type Transaction struct {
 
 	ContactName string `gorm:"size:100" json:"contact_name"`
 
-	ExpenseType ExpenseType `gorm:"type:varchar(20);default:'personal'" json:"expense_type"`
+	ExpenseType ExpenseType `gorm:"type:varchar(20);default:'personal';index" json:"expense_type"`
 
-	GroupID *uint `json:"group_id,omitempty"`
+	GroupID *uint `gorm:"index;index:idx_tx_from_group,priority:2;index:idx_tx_to_group,priority:2" json:"group_id,omitempty"`
 
 	// GroupExpenseID links a transaction back to the group expense that
 	// generated it, so editing or deleting that expense can clean up the

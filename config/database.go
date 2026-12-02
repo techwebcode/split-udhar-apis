@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"split-udhar-apis/migrations"
 	"split-udhar-apis/models"
 
 	"github.com/joho/godotenv"
@@ -24,8 +25,11 @@ func AutoMigrate(db *gorm.DB) error {
 		&models.GroupExpenseEditLog{},
 		&models.UserDevice{},
 		&models.NotificationOutbox{},
-		&models.PaymentReport{},
 	); err != nil {
+		return err
+	}
+
+	if err := migrations.EnsureGroupExpensesCursorIndex(db); err != nil {
 		return err
 	}
 

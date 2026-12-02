@@ -2,13 +2,32 @@ package repositories
 
 import (
 	"errors"
+	"math"
 	"time"
 
+	"split-udhar-apis/dto"
 	"split-udhar-apis/models"
 	"split-udhar-apis/utils"
 
 	"gorm.io/gorm"
 )
+
+// GroupExpensePageFilter specifies SQL filter, sort, and composite cursor bounds
+// for paginated group transaction queries.
+type GroupExpensePageFilter struct {
+	GroupID         uint
+	StartTime       *time.Time
+	EndTime         *time.Time
+	EndInclusive    bool
+	PaidByMobiles   []string
+	Kind            string
+	Sort            string
+	CursorCreatedAt *time.Time
+	CursorAmount    *float64
+	CursorID        uint
+	HasCursor       bool
+	Limit           int
+}
 
 type GroupRepository struct {
 	DB *gorm.DB
@@ -199,4 +218,187 @@ func (r *GroupRepository) LinkUserToGroupMembers(user *models.User) error {
 
 func (r *GroupRepository) UpdateGroupImageKey(groupID uint, key string) error {
 	return r.DB.Model(&models.Group{}).Where("id = ?", groupID).Update("group_image_key", key).Error
+}
+
+// GetGroupMetaByID fetches a group and its active members without preloading all expenses.
+func (r *GroupRepository) GetGroupMetaByID(id uint) (*models.Group, error) {
+	var group models.Group
+	err := r.DB.
+		Preload("Members", func(db *gorm.DB) *gorm.DB {
+			return db.Where("deleted_at IS NULL")
+		}).
+		First(&group, id).Error
+
+	if err != nil && errors.Is(err, gorm.ErrRecordNotFound) {
+		err = r.DB.Unscoped().
+			Preload("Members", func(db *gorm.DB) *gorm.DB {
+				return db.Where("deleted_at IS NULL")
+			}).
+			First(&group, id).Error
+	}
+
+	if err != nil {
+		return nil, err
+	}
+	return &group, nil
+}
+
+func (r *GroupRepository) applyGroupExpenseFilters(query *gorm.DB, filter GroupExpensePageFilter) *gorm.DB {
+	query = query.Where("group_id = ? AND deleted_at IS NULL AND is_deleted = false", filter.GroupID)
+
+	if filter.StartTime != nil {
+		query = query.Where("created_at >= ?", *filter.StartTime)
+	}
+	if filter.EndTime != nil {
+		if filter.EndInclusive {
+			query = query.Where("created_at <= ?", *filter.EndTime)
+		} else {
+			query = query.Where("created_at < ?", *filter.EndTime)
+		}
+	}
+	if len(filter.PaidByMobiles) > 0 {
+		query = query.Where("payer_mobile IN ?", filter.PaidByMobiles)
+	}
+	switch filter.Kind {
+	case string(models.GroupExpenseKindExpense):
+		query = query.Where("kind = ? AND description NOT LIKE ?", models.GroupExpenseKindExpense, "Settlement:%")
+	case string(models.GroupExpenseKindSettlement):
+		query = query.Where("(kind = ? OR description LIKE ?)", models.GroupExpenseKindSettlement, "Settlement:%")
+	}
+
+	return query
+}
+
+// GetGroupExpensesPaginated queries up to limit+1 group transactions using composite cursor
+// tie-breaking and server-side date/member/kind filters without running COUNT(*).
+func (r *GroupRepository) GetGroupExpensesPaginated(filter GroupExpensePageFilter) ([]models.GroupExpense, error) {
+	query := r.applyGroupExpenseFilters(r.DB.Model(&models.GroupExpense{}), filter)
+
+	sortMode := filter.Sort
+	if sortMode == "" {
+		sortMode = "newest"
+	}
+
+	if filter.HasCursor {
+		switch sortMode {
+		case "oldest":
+			if filter.CursorCreatedAt != nil {
+				query = query.Where(
+					"(created_at > ? OR (created_at = ? AND id > ?))",
+					*filter.CursorCreatedAt, *filter.CursorCreatedAt, filter.CursorID,
+				)
+			}
+		case "highest":
+			if filter.CursorAmount != nil {
+				query = query.Where(
+					"(amount < ? OR (amount = ? AND id < ?))",
+					*filter.CursorAmount, *filter.CursorAmount, filter.CursorID,
+				)
+			}
+		case "lowest":
+			if filter.CursorAmount != nil {
+				query = query.Where(
+					"(amount > ? OR (amount = ? AND id < ?))",
+					*filter.CursorAmount, *filter.CursorAmount, filter.CursorID,
+				)
+			}
+		default: // "newest"
+			if filter.CursorCreatedAt != nil {
+				query = query.Where(
+					"(created_at < ? OR (created_at = ? AND id < ?))",
+					*filter.CursorCreatedAt, *filter.CursorCreatedAt, filter.CursorID,
+				)
+			}
+		}
+	}
+
+	switch sortMode {
+	case "oldest":
+		query = query.Order("created_at ASC, id ASC")
+	case "highest":
+		query = query.Order("amount DESC, id DESC")
+	case "lowest":
+		query = query.Order("amount ASC, id DESC")
+	default:
+		query = query.Order("created_at DESC, id DESC")
+	}
+
+	var expenses []models.GroupExpense
+	if err := query.Limit(filter.Limit + 1).Find(&expenses).Error; err != nil {
+		return nil, err
+	}
+	return expenses, nil
+}
+
+// GetGroupTransactionsSummary computes authoritative full-group and filtered totals
+// on the backend so UI cards never rely on partially paginated client arrays.
+func (r *GroupRepository) GetGroupTransactionsSummary(
+	group *models.Group,
+	userMobile string,
+	filter GroupExpensePageFilter,
+) (dto.GroupTransactionsSummary, error) {
+	var summary dto.GroupTransactionsSummary
+
+	var totalSpend float64
+	if err := r.DB.Model(&models.GroupExpense{}).
+		Where("group_id = ? AND deleted_at IS NULL AND is_deleted = false", filter.GroupID).
+		Select("COALESCE(SUM(amount), 0)").
+		Scan(&totalSpend).Error; err != nil {
+		return summary, err
+	}
+
+	var filteredTotal float64
+	filteredQuery := r.applyGroupExpenseFilters(r.DB.Model(&models.GroupExpense{}), filter).
+		Where("kind <> ? AND description NOT LIKE ?", models.GroupExpenseKindSettlement, "Settlement:%")
+	if err := filteredQuery.Select("COALESCE(SUM(amount), 0)").Scan(&filteredTotal).Error; err != nil {
+		return summary, err
+	}
+
+	var netBalance float64
+	if group != nil {
+		for _, m := range group.Members {
+			if utils.SameMobile(m.UserMobile, userMobile) {
+				netBalance = m.Balance
+				break
+			}
+		}
+	}
+
+	summary.TotalSpend = math.Round(totalSpend*100) / 100
+	summary.FilteredTotal = math.Round(filteredTotal*100) / 100
+	summary.NetBalance = math.Round(netBalance*100) / 100
+	if summary.NetBalance > 0 {
+		summary.YouReceive = summary.NetBalance
+	} else if summary.NetBalance < 0 {
+		summary.ToPay = math.Round((-summary.NetBalance)*100) / 100
+	}
+
+	return summary, nil
+}
+
+// GetGroupAvailableMonths returns distinct YYYY-MM month keys containing active
+// transactions for the group, ordered newest first.
+func (r *GroupRepository) GetGroupAvailableMonths(groupID uint) ([]string, error) {
+	monthExpr := "DATE_FORMAT(created_at, '%Y-%m')"
+	if r.DB.Dialector.Name() == "sqlite" {
+		monthExpr = "strftime('%Y-%m', created_at)"
+	}
+
+	var months []string
+	err := r.DB.Model(&models.GroupExpense{}).
+		Where("group_id = ? AND deleted_at IS NULL AND is_deleted = false", groupID).
+		Select("DISTINCT " + monthExpr + " AS month_key").
+		Order("month_key DESC").
+		Pluck("month_key", &months).Error
+	if err != nil {
+		return nil, err
+	}
+
+	result := make([]string, 0, len(months))
+	for _, m := range months {
+		if m != "" {
+			result = append(result, m)
+		}
+	}
+	return result, nil
 }

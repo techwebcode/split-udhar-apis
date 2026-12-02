@@ -1,5 +1,7 @@
 package dto
 
+import "split-udhar-apis/models"
+
 type CreateGroupRequest struct {
 	Name        string         `json:"name" binding:"required"`
 	Description string         `json:"description"`
@@ -36,8 +38,40 @@ type UpdateGroupRequest struct {
 	Description string `json:"description"`
 }
 
-
 type GroupImageResponse struct {
 	GroupImageKey string `json:"group_image_key"`
 	GroupImageURL string `json:"group_image_url"`
+}
+
+// GroupTransactionsQuery captures pagination, sorting, and server-side filter inputs
+// for GET /groups/:id/transactions.
+type GroupTransactionsQuery struct {
+	Limit     int
+	Cursor    string
+	StartDate string
+	EndDate   string
+	Month     string
+	Year      string
+	PaidBy    string
+	Kind      string
+	Sort      string
+}
+
+// GroupTransactionsSummary contains authoritative server-computed totals across the
+// full group and the active filter set.
+type GroupTransactionsSummary struct {
+	TotalSpend    float64 `json:"total_spend"`
+	FilteredTotal float64 `json:"filtered_total"`
+	YouReceive    float64 `json:"you_receive"`
+	ToPay         float64 `json:"to_pay"`
+	NetBalance    float64 `json:"net_balance"`
+}
+
+// GroupTransactionsResponse is the paginated payload returned by GET /groups/:id/transactions.
+type GroupTransactionsResponse struct {
+	Data            []models.GroupExpense    `json:"data"`
+	NextCursor      *string                  `json:"next_cursor"`
+	HasMore         bool                     `json:"has_more"`
+	Summary         GroupTransactionsSummary `json:"summary"`
+	AvailableMonths []string                 `json:"available_months"`
 }

@@ -17,6 +17,7 @@ func GroupRoutes(router *gin.RouterGroup, db *gorm.DB) {
 		groups.POST("", controller.Create)
 		groups.GET("", controller.GetUserGroups)
 		groups.GET("/:id", controller.GetGroupDetails)
+		groups.GET("/:id/transactions", controller.GetGroupTransactions)
 		groups.PUT("/:id", controller.UpdateGroup)
 		groups.GET("/:id/image", controller.GetGroupImage)
 		groups.POST("/:id/image", controller.UploadGroupImage)

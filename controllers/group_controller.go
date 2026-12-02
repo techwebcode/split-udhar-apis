@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"split-udhar-apis/dto"
@@ -89,6 +90,74 @@ func (g *GroupController) GetGroupDetails(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data":    group,
+	})
+}
+
+func (g *GroupController) GetGroupTransactions(c *gin.Context) {
+	idStr := c.Param("id")
+	id, err := strconv.ParseUint(idStr, 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"success": false,
+			"message": "Invalid group id",
+		})
+		return
+	}
+
+	limit := 0
+	if limitStr := c.Query("limit"); limitStr != "" {
+		parsedLimit, err := strconv.Atoi(limitStr)
+		if err != nil || parsedLimit <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"success": false,
+				"message": "Invalid limit parameter",
+			})
+			return
+		}
+		limit = parsedLimit
+	}
+
+	query := dto.GroupTransactionsQuery{
+		Limit:     limit,
+		Cursor:    c.Query("cursor"),
+		StartDate: c.Query("start_date"),
+		EndDate:   c.Query("end_date"),
+		Month:     c.Query("month"),
+		Year:      c.Query("year"),
+		PaidBy:    c.Query("paid_by"),
+		Kind:      c.Query("kind"),
+		Sort:      c.Query("sort"),
+	}
+
+	userMobile := c.GetString("mobile")
+	resp, err := g.Service.GetGroupTransactions(uint(id), userMobile, query)
+	if err != nil {
+		var invalidErr *services.InvalidGroupQueryError
+		if errors.As(err, &invalidErr) {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"success": false,
+				"message": err.Error(),
+			})
+			return
+		}
+		status := http.StatusNotFound
+		if err.Error() == "unauthorized access to group" {
+			status = http.StatusForbidden
+		}
+		c.JSON(status, gin.H{
+			"success": false,
+			"message": err.Error(),
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success":          true,
+		"data":             resp.Data,
+		"next_cursor":      resp.NextCursor,
+		"has_more":         resp.HasMore,
+		"summary":          resp.Summary,
+		"available_months": resp.AvailableMonths,
 	})
 }
 

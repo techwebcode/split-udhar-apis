@@ -35,17 +35,34 @@ func extractTenDigits(mobile string) string {
 	return utils.NormalizeMobile(mobile)
 }
 
+// personalOnlyScope restricts transaction queries strictly to 1-to-1 personal
+// ledger rows, excluding any group-linked or group-type transactions.
+func (r *TransactionRepository) personalOnlyScope(db *gorm.DB) *gorm.DB {
+	return db.Where(
+		"transactions.group_id IS NULL AND (transactions.expense_type IS NULL OR transactions.expense_type = '' OR transactions.expense_type != ?)",
+		models.ExpenseGroup,
+	)
+}
+
+func (r *TransactionRepository) tailTenExpr(col string) string {
+	if r.DB != nil && r.DB.Dialector != nil && r.DB.Dialector.Name() == "sqlite" {
+		return "SUBSTR(" + col + ", -10)"
+	}
+	return "RIGHT(" + col + ", 10)"
+}
+
 func (r *TransactionRepository) GetTransactionsBetween(userMobile, otherMobile string) ([]models.Transaction, error) {
 	var transactions []models.Transaction
 	u10 := extractTenDigits(userMobile)
 	o10 := extractTenDigits(otherMobile)
+	fromTail := r.tailTenExpr("transactions.from_mobile")
+	toTail := r.tailTenExpr("transactions.to_mobile")
 
-	err := r.DB.
-		Select("transactions.*, CASE WHEN transactions.is_archived = true OR `groups`.deleted_at IS NOT NULL THEN true ELSE false END as is_archived").
-		Joins("LEFT JOIN `groups` ON transactions.group_id = `groups`.id").
+	err := r.personalOnlyScope(r.DB).
+		Select("transactions.*").
 		Where(
-			"((transactions.from_mobile = ? OR RIGHT(transactions.from_mobile, 10) = ?) AND (transactions.to_mobile = ? OR RIGHT(transactions.to_mobile, 10) = ?)) OR "+
-				"((transactions.from_mobile = ? OR RIGHT(transactions.from_mobile, 10) = ?) AND (transactions.to_mobile = ? OR RIGHT(transactions.to_mobile, 10) = ?))",
+			"((transactions.from_mobile = ? OR "+fromTail+" = ?) AND (transactions.to_mobile = ? OR "+toTail+" = ?)) OR "+
+				"((transactions.from_mobile = ? OR "+fromTail+" = ?) AND (transactions.to_mobile = ? OR "+toTail+" = ?))",
 			userMobile, u10, otherMobile, o10,
 			otherMobile, o10, userMobile, u10,
 		).
@@ -58,12 +75,13 @@ func (r *TransactionRepository) GetTransactionsBetween(userMobile, otherMobile s
 func (r *TransactionRepository) GetUserTransactions(userMobile string) ([]models.Transaction, error) {
 	var transactions []models.Transaction
 	u10 := extractTenDigits(userMobile)
+	fromTail := r.tailTenExpr("transactions.from_mobile")
+	toTail := r.tailTenExpr("transactions.to_mobile")
 
-	err := r.DB.
-		Select("transactions.*, CASE WHEN transactions.is_archived = true OR `groups`.deleted_at IS NOT NULL THEN true ELSE false END as is_archived").
-		Joins("LEFT JOIN `groups` ON transactions.group_id = `groups`.id").
+	err := r.personalOnlyScope(r.DB).
+		Select("transactions.*").
 		Where(
-			"transactions.from_mobile = ? OR transactions.to_mobile = ? OR RIGHT(transactions.from_mobile, 10) = ? OR RIGHT(transactions.to_mobile, 10) = ?",
+			"transactions.from_mobile = ? OR transactions.to_mobile = ? OR "+fromTail+" = ? OR "+toTail+" = ?",
 			userMobile, userMobile, u10, u10,
 		).
 		Order("transactions.transaction_date DESC").
@@ -119,13 +137,13 @@ func (r *TransactionRepository) GetDashboardData(mobile string) (
 ) {
 	var transactions []models.Transaction
 	u10 := extractTenDigits(mobile)
+	fromTail := r.tailTenExpr("transactions.from_mobile")
+	toTail := r.tailTenExpr("transactions.to_mobile")
 
-	err = r.DB.
-		Select("transactions.*, CASE WHEN transactions.is_archived = true OR `groups`.deleted_at IS NOT NULL THEN true ELSE false END as is_archived").
-		Joins("LEFT JOIN `groups` ON transactions.group_id = `groups`.id").
-		Where("`groups`.deleted_at IS NULL OR transactions.group_id IS NULL").
+	err = r.personalOnlyScope(r.DB).
+		Select("transactions.*").
 		Where(
-			"transactions.from_mobile = ? OR transactions.to_mobile = ? OR RIGHT(transactions.from_mobile, 10) = ? OR RIGHT(transactions.to_mobile, 10) = ?",
+			"transactions.from_mobile = ? OR transactions.to_mobile = ? OR "+fromTail+" = ? OR "+toTail+" = ?",
 			mobile, mobile, u10, u10,
 		).
 		Find(&transactions).Error
@@ -140,7 +158,7 @@ func (r *TransactionRepository) GetDashboardData(mobile string) (
 		if transaction.IsDeleted || transaction.IsArchived {
 			continue
 		}
-		// Group split transactions are not merged into peer-to-peer friend balances
+		// Defensive guard: group split transactions must never bleed into 1-to-1 dashboard totals
 		if transaction.GroupID != nil || transaction.ExpenseType == models.ExpenseGroup {
 			continue
 		}
@@ -174,21 +192,6 @@ func (r *TransactionRepository) GetDashboardData(mobile string) (
 		}
 	}
 
-	// Add current user's personal financial position from groups (group_members)
-	var memberBalances []float64
-	_ = r.DB.Model(&models.GroupMember{}).
-		Joins("JOIN `groups` ON `groups`.id = group_members.group_id AND `groups`.deleted_at IS NULL").
-		Where("(group_members.user_mobile = ? OR RIGHT(group_members.user_mobile, 10) = ?) AND group_members.deleted_at IS NULL", mobile, u10).
-		Pluck("group_members.balance", &memberBalances).Error
-
-	for _, bal := range memberBalances {
-		if bal > 0 {
-			received += bal
-		} else if bal < 0 {
-			given += -bal
-		}
-	}
-
 	return
 }
 
@@ -199,13 +202,14 @@ func (r *TransactionRepository) GetTransactionsByMobile(
 	var transactions []models.Transaction
 	u10 := extractTenDigits(userMobile)
 	c10 := extractTenDigits(contactMobile)
+	fromTail := r.tailTenExpr("transactions.from_mobile")
+	toTail := r.tailTenExpr("transactions.to_mobile")
 
-	err := r.DB.
-		Select("transactions.*, CASE WHEN transactions.is_archived = true OR `groups`.deleted_at IS NOT NULL THEN true ELSE false END as is_archived").
-		Joins("LEFT JOIN `groups` ON transactions.group_id = `groups`.id").
+	err := r.personalOnlyScope(r.DB).
+		Select("transactions.*").
 		Where(
-			"((transactions.from_mobile = ? OR RIGHT(transactions.from_mobile, 10) = ?) AND (transactions.to_mobile = ? OR RIGHT(transactions.to_mobile, 10) = ?)) OR "+
-				"((transactions.from_mobile = ? OR RIGHT(transactions.from_mobile, 10) = ?) AND (transactions.to_mobile = ? OR RIGHT(transactions.to_mobile, 10) = ?))",
+			"((transactions.from_mobile = ? OR "+fromTail+" = ?) AND (transactions.to_mobile = ? OR "+toTail+" = ?)) OR "+
+				"((transactions.from_mobile = ? OR "+fromTail+" = ?) AND (transactions.to_mobile = ? OR "+toTail+" = ?))",
 			userMobile, u10, contactMobile, c10,
 			contactMobile, c10, userMobile, u10,
 		).

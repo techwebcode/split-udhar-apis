@@ -122,10 +122,9 @@ func (s *AuthService) GoogleAuth(idToken string) (*GoogleAuthResult, error) {
 			_ = s.UserRepo.Update(user)
 		}
 
-		// Check if profile is complete (needs valid mobile AND mpin)
+		// Check if profile is complete (valid mobile; MPIN is no longer required at Google signup)
 		isComplete := strings.TrimSpace(user.Mobile) != "" &&
-			strings.TrimSpace(user.Mobile) != "0000000000" &&
-			strings.TrimSpace(user.MPIN) != ""
+			strings.TrimSpace(user.Mobile) != "0000000000"
 
 		if isComplete {
 			token, err := utils.GenerateToken(user.ID, user.Email, user.Mobile)
@@ -171,14 +170,21 @@ func (s *AuthService) CompleteGoogleSignup(req dto.CompleteGoogleSignupRequest) 
 	mobile := strings.TrimSpace(req.Mobile)
 	mpin := strings.TrimSpace(req.MPIN)
 
-	if email == "" || googleID == "" || fullName == "" || len(mobile) != 10 || len(mpin) != 4 {
-		return "", "", nil, errors.New("all fields (name, email, mobile, 4-digit mpin) are required")
+	if email == "" || googleID == "" || fullName == "" || len(mobile) != 10 {
+		return "", "", nil, errors.New("all fields (name, email, mobile) are required")
+	}
+	if mpin != "" && len(mpin) != 4 {
+		return "", "", nil, errors.New("mpin must be 4 digits when provided")
 	}
 
-	// Hash MPIN
-	hashedMPIN, err := bcrypt.GenerateFromPassword([]byte(mpin), bcrypt.DefaultCost)
-	if err != nil {
-		return "", "", nil, fmt.Errorf("failed to process MPIN: %v", err)
+	// Hash optional MPIN (preserved for backwards compatibility; omitted in new signup flows)
+	var hashedMPIN []byte
+	if mpin != "" {
+		var err error
+		hashedMPIN, err = bcrypt.GenerateFromPassword([]byte(mpin), bcrypt.DefaultCost)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("failed to process MPIN: %v", err)
+		}
 	}
 
 	var user *models.User
@@ -195,9 +201,11 @@ func (s *AuthService) CompleteGoogleSignup(req dto.CompleteGoogleSignupRequest) 
 		user.GoogleID = googleID
 		user.AuthProvider = "google"
 		user.IsVerified = true
-		user.MPIN = string(hashedMPIN)
-		user.MPINFailedAttempts = 0
-		user.MPINLockedUntil = nil
+		if len(hashedMPIN) > 0 {
+			user.MPIN = string(hashedMPIN)
+			user.MPINFailedAttempts = 0
+			user.MPINLockedUntil = nil
+		}
 
 		if err := s.UserRepo.Update(user); err != nil {
 			return "", "", nil, fmt.Errorf("failed to update user profile: %v", err)

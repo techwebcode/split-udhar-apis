@@ -38,6 +38,7 @@ func setupIsolationTestDB(t *testing.T) *gorm.DB {
 		&models.GroupExpenseEditLog{},
 		&models.UserDevice{},
 		&models.NotificationOutbox{},
+		&models.RemovedFriend{},
 	); err != nil {
 		t.Fatalf("failed to migrate schema: %v", err)
 	}
@@ -242,5 +243,92 @@ func TestStrictIsolationBetweenOneToOneAndGroupTransactions(t *testing.T) {
 	}
 	if err := txService.UnarchiveTransaction(groupTx.ID, userAMobile); err == nil {
 		t.Fatal("expected UnarchiveTransaction to reject group transaction")
+	}
+}
+
+func TestRemoveFriend_AsymmetricVisibility_A_vs_B(t *testing.T) {
+	db := setupIsolationTestDB(t)
+	txService := NewTransactionService(db)
+	userRepo := repositories.NewUserRepository(db)
+
+	aliceMobile := "9000000001"
+	bobMobile := "9876543210"
+
+	for _, u := range []models.User{
+		{FullName: "Alice", Email: "alice_rm@test.com", Mobile: aliceMobile, IsVerified: true},
+		{FullName: "Bob", Email: "bob_rm@test.com", Mobile: bobMobile, IsVerified: true},
+	} {
+		user := u
+		if err := userRepo.Create(&user); err != nil {
+			t.Fatalf("failed to seed user: %v", err)
+		}
+	}
+
+	// Alice gives Bob 300 -> unsettled, RemoveFriend must fail
+	if err := txService.CreateTransaction(aliceMobile, dto.CreateTransactionRequest{
+		Mobile: bobMobile, ContactName: "Bob", Amount: 300, Type: "give", Note: "Cab",
+	}); err != nil {
+		t.Fatalf("CreateTransaction give failed: %v", err)
+	}
+	if err := txService.RemoveFriend(aliceMobile, bobMobile); err == nil {
+		t.Fatal("expected RemoveFriend to reject unsettled friend")
+	}
+
+	// Settle: Alice receives 300 from Bob -> net balance = 0
+	if err := txService.CreateTransaction(aliceMobile, dto.CreateTransactionRequest{
+		Mobile: bobMobile, ContactName: "Bob", Amount: 300, Type: "receive", Note: "Settled",
+	}); err != nil {
+		t.Fatalf("CreateTransaction receive failed: %v", err)
+	}
+	if err := txService.RemoveFriend(aliceMobile, bobMobile); err != nil {
+		t.Fatalf("expected RemoveFriend to succeed after settle, got %v", err)
+	}
+
+	// Alice's dashboard MUST NOT show Bob in summary, but still returns removed_friends = ["9876543210"]
+	dashA, err := txService.GetDashboard(aliceMobile)
+	if err != nil {
+		t.Fatalf("GetDashboard(Alice) failed: %v", err)
+	}
+	if len(dashA.Summary) != 0 {
+		t.Fatalf("expected Bob hidden from Alice's dashboard summary, got %d items", len(dashA.Summary))
+	}
+	if len(dashA.RemovedFriends) != 1 || dashA.RemovedFriends[0] != bobMobile {
+		t.Fatalf("expected removed_friends=[%s] for Alice, got %+v", bobMobile, dashA.RemovedFriends)
+	}
+
+	// Bob's dashboard MUST STILL show Alice!
+	dashB, err := txService.GetDashboard(bobMobile)
+	if err != nil {
+		t.Fatalf("GetDashboard(Bob) failed: %v", err)
+	}
+	if len(dashB.Summary) != 1 {
+		t.Fatalf("expected Alice still visible on Bob's dashboard, got %d items", len(dashB.Summary))
+	}
+	if len(dashB.RemovedFriends) != 0 {
+		t.Fatalf("expected empty removed_friends for Bob, got %+v", dashB.RemovedFriends)
+	}
+
+	// History remains preserved for Alice too
+	histA, err := txService.GetTransactionHistory(aliceMobile, bobMobile)
+	if err != nil {
+		t.Fatalf("GetTransactionHistory failed: %v", err)
+	}
+	histTxns, ok := histA.Transactions.([]models.Transaction)
+	if !ok || len(histTxns) != 2 {
+		t.Fatalf("expected preserved 2 history items for Alice, got %+v", histA.Transactions)
+	}
+
+	// Adding a new transaction later re-surfaces Bob cleanly on Alice's dashboard
+	if err := txService.CreateTransaction(bobMobile, dto.CreateTransactionRequest{
+		Mobile: aliceMobile, ContactName: "Alice", Amount: 50, Type: "give", Note: "Coffee",
+	}); err != nil {
+		t.Fatalf("new CreateTransaction failed: %v", err)
+	}
+	dashAAfter, err := txService.GetDashboard(aliceMobile)
+	if err != nil {
+		t.Fatalf("GetDashboard(Alice) after new tx failed: %v", err)
+	}
+	if len(dashAAfter.Summary) != 1 {
+		t.Fatalf("expected Bob to reappear on Alice's dashboard after new tx, got %d", len(dashAAfter.Summary))
 	}
 }

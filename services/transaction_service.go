@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"math/rand"
 	"time"
 
@@ -81,6 +82,9 @@ func (s *TransactionService) CreateTransaction(userMobile string, req dto.Create
 	if err := s.transactionRepo.Create(&transaction); err != nil {
 		return err
 	}
+
+	// Re-surface contact if either participant had previously hidden the other.
+	_ = s.transactionRepo.UnhideFriendPair(userMobile, req.Mobile)
 
 	// Dispatch FCM notification to target recipient asynchronously
 	go func() {
@@ -280,22 +284,58 @@ type DashboardResponse struct {
 	Balance           float64                          `json:"balance"`
 	TotalTransactions int64                            `json:"total_transactions"`
 	Summary           []dto.TransactionSummaryResponse `json:"summary"`
+	RemovedFriends    []string                         `json:"removed_friends"`
+}
+
+func hasActivityAfterRemoval(item dto.TransactionSummaryResponse, removedAt time.Time) bool {
+	if item.LastTransactionDate.After(removedAt) {
+		return true
+	}
+	for _, t := range item.Transactions {
+		if t.IsDeleted || t.IsArchived {
+			continue
+		}
+		if t.CreatedAt.After(removedAt) || t.TransactionDate.After(removedAt) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *TransactionService) GetDashboard(
 	mobile string,
 ) (*DashboardResponse, error) {
-
-	given, received, count, err :=
-		s.transactionRepo.GetDashboardData(mobile)
-
+	transactions, err := s.transactionRepo.GetUserTransactions(mobile)
 	if err != nil {
 		return nil, err
 	}
 
-	summary, err := s.GetTransactionSummary(mobile)
-	if err != nil {
-		summary = []dto.TransactionSummaryResponse{}
+	summary := s.buildTransactionSummary(mobile, transactions)
+	hiddenMap, _ := s.transactionRepo.GetHiddenFriendsMap(mobile)
+
+	filteredSummary := make([]dto.TransactionSummaryResponse, 0, len(summary))
+	removedList := make([]string, 0, len(hiddenMap))
+
+	var given, received float64
+	var count int64
+	for _, item := range summary {
+		key := utils.NormalizeMobile(item.Mobile)
+		if key != "" {
+			if removedAt, hidden := hiddenMap[key]; hidden &&
+				math.Abs(item.Balance) < 0.001 &&
+				!hasActivityAfterRemoval(item, removedAt) {
+				removedList = append(removedList, key)
+				continue
+			}
+		}
+
+		filteredSummary = append(filteredSummary, item)
+		count += int64(item.TotalTransactions)
+		if item.Balance > 0 {
+			received += item.Balance
+		} else if item.Balance < 0 {
+			given += -item.Balance
+		}
 	}
 
 	return &DashboardResponse{
@@ -305,25 +345,62 @@ func (s *TransactionService) GetDashboard(
 		// convention of GetTransactionHistory and of summary[].balance.
 		Balance:           received - given,
 		TotalTransactions: count,
-		Summary:           summary,
+		Summary:           filteredSummary,
+		RemovedFriends:    removedList,
 	}, nil
 }
 
 func (s *TransactionService) GetTransactionSummary(
 	userMobile string,
 ) ([]dto.TransactionSummaryResponse, error) {
-
-	transactions, err :=
-		s.transactionRepo.GetUserTransactions(userMobile)
-
+	transactions, err := s.transactionRepo.GetUserTransactions(userMobile)
 	if err != nil {
 		return nil, err
+	}
+
+	return s.buildTransactionSummary(userMobile, transactions), nil
+}
+
+func (s *TransactionService) buildTransactionSummary(
+	userMobile string,
+	transactions []models.Transaction,
+) []dto.TransactionSummaryResponse {
+	// Collect unique contact mobiles first so we resolve registered user names
+	// in a single indexed batch query instead of an N+1 query per transaction row.
+	uniqueMobiles := make([]string, 0)
+	seenKeys := make(map[string]struct{})
+	for _, transaction := range transactions {
+		if transaction.IsDeleted || transaction.IsArchived {
+			continue
+		}
+		if transaction.GroupID != nil || transaction.ExpenseType == models.ExpenseGroup {
+			continue
+		}
+		userIsPayer := utils.SameMobile(transaction.FromMobile, userMobile)
+		contactMobile := transaction.FromMobile
+		if userIsPayer {
+			contactMobile = transaction.ToMobile
+		}
+		key := utils.NormalizeMobile(contactMobile)
+		if key == "" {
+			key = contactMobile
+		}
+		if key != "" {
+			if _, ok := seenKeys[key]; !ok {
+				seenKeys[key] = struct{}{}
+				uniqueMobiles = append(uniqueMobiles, contactMobile)
+			}
+		}
+	}
+
+	regUsers, err := s.userRepo.GetByMobiles(uniqueMobiles)
+	if err != nil {
+		regUsers = map[string]*models.User{}
 	}
 
 	summaryMap := make(map[string]*dto.TransactionSummaryResponse)
 
 	for _, transaction := range transactions {
-
 		if transaction.IsDeleted || transaction.IsArchived {
 			continue
 		}
@@ -350,11 +427,15 @@ func (s *TransactionService) GetTransactionSummary(
 			key = contactMobile
 		}
 
-		regUser, err := s.userRepo.GetByMobile(contactMobile)
+		regUser := regUsers[key]
+		if regUser == nil {
+			regUser = regUsers[contactMobile]
+		}
+
 		isRegistered := false
 		registeredName := ""
 		displayName := transaction.ContactName
-		if err == nil && regUser != nil && regUser.FullName != "" {
+		if regUser != nil && regUser.FullName != "" {
 			isRegistered = true
 			registeredName = regUser.FullName
 			displayName = regUser.FullName
@@ -399,15 +480,12 @@ func (s *TransactionService) GetTransactionSummary(
 		}
 	}
 
-	response := make([]dto.TransactionSummaryResponse, 0)
-
+	response := make([]dto.TransactionSummaryResponse, 0, len(summaryMap))
 	for _, item := range summaryMap {
-
 		response = append(response, *item)
-
 	}
 
-	return response, nil
+	return response
 }
 
 func (s *TransactionService) GetTransactionHistory(
@@ -517,4 +595,40 @@ func (s *TransactionService) UnarchiveTransaction(id uint, userMobile string) er
 	}
 
 	return s.transactionRepo.Unarchive(id)
+}
+
+// RemoveFriend hides friendMobile from userMobile's own dashboard/friends list
+// after their 1-to-1 balance is settled. Transaction history and the peer's
+// own dashboard visibility remain completely untouched.
+func (s *TransactionService) RemoveFriend(userMobile, friendMobile string) error {
+	normUser := utils.NormalizeMobile(userMobile)
+	normFriend := utils.NormalizeMobile(friendMobile)
+	if normUser == "" || normFriend == "" {
+		return errors.New("valid friend mobile number is required")
+	}
+	if normUser == normFriend {
+		return errors.New("you cannot remove yourself")
+	}
+
+	history, err := s.GetTransactionHistory(userMobile, friendMobile)
+	if err != nil {
+		return err
+	}
+	if math.Abs(history.Balance) > 0.001 {
+		return errors.New("settle the balance before removing this friend")
+	}
+
+	return s.transactionRepo.HideFriend(normUser, normFriend)
+}
+
+func (s *TransactionService) GetRemovedFriends(userMobile string) ([]string, error) {
+	hiddenMap, err := s.transactionRepo.GetHiddenFriendsMap(userMobile)
+	if err != nil {
+		return nil, err
+	}
+	res := make([]string, 0, len(hiddenMap))
+	for mob := range hiddenMap {
+		res = append(res, mob)
+	}
+	return res, nil
 }

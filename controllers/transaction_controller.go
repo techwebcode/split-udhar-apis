@@ -320,3 +320,47 @@ func (t *TransactionController) Unarchive(c *gin.Context) {
 		"message": "Transaction unarchived successfully",
 	})
 }
+
+func (t *TransactionController) RemoveFriend(c *gin.Context) {
+	var body struct {
+		Mobile string `json:"mobile" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"success": false,
+			"message": "Friend mobile number is required",
+		})
+		return
+	}
+
+	userMobile := c.GetString("mobile")
+	if err := t.Service.RemoveFriend(userMobile, body.Mobile); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"success": false,
+			"message": err.Error(),
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "Friend removed from active list",
+	})
+}
+
+func (t *TransactionController) GetRemovedFriends(c *gin.Context) {
+	userMobile := c.GetString("mobile")
+	list, err := t.Service.GetRemovedFriends(userMobile)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"message": err.Error(),
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data":    list,
+	})
+}

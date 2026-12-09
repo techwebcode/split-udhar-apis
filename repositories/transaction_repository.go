@@ -3,6 +3,7 @@ package repositories
 import (
 	"split-udhar-apis/models"
 	"split-udhar-apis/utils"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -44,27 +45,21 @@ func (r *TransactionRepository) personalOnlyScope(db *gorm.DB) *gorm.DB {
 	)
 }
 
-func (r *TransactionRepository) tailTenExpr(col string) string {
-	if r.DB != nil && r.DB.Dialector != nil && r.DB.Dialector.Name() == "sqlite" {
-		return "SUBSTR(" + col + ", -10)"
-	}
-	return "RIGHT(" + col + ", 10)"
-}
-
 func (r *TransactionRepository) GetTransactionsBetween(userMobile, otherMobile string) ([]models.Transaction, error) {
-	var transactions []models.Transaction
-	u10 := extractTenDigits(userMobile)
-	o10 := extractTenDigits(otherMobile)
-	fromTail := r.tailTenExpr("transactions.from_mobile")
-	toTail := r.tailTenExpr("transactions.to_mobile")
+	uVariants := utils.MobileLookupVariants(userMobile)
+	oVariants := utils.MobileLookupVariants(otherMobile)
+	if len(uVariants) == 0 || len(oVariants) == 0 {
+		return []models.Transaction{}, nil
+	}
 
+	var transactions []models.Transaction
 	err := r.personalOnlyScope(r.DB).
 		Select("transactions.*").
 		Where(
-			"((transactions.from_mobile = ? OR "+fromTail+" = ?) AND (transactions.to_mobile = ? OR "+toTail+" = ?)) OR "+
-				"((transactions.from_mobile = ? OR "+fromTail+" = ?) AND (transactions.to_mobile = ? OR "+toTail+" = ?))",
-			userMobile, u10, otherMobile, o10,
-			otherMobile, o10, userMobile, u10,
+			"(transactions.from_mobile IN ? AND transactions.to_mobile IN ?) OR "+
+				"(transactions.from_mobile IN ? AND transactions.to_mobile IN ?)",
+			uVariants, oVariants,
+			oVariants, uVariants,
 		).
 		Order("transactions.transaction_date DESC").
 		Find(&transactions).Error
@@ -73,16 +68,17 @@ func (r *TransactionRepository) GetTransactionsBetween(userMobile, otherMobile s
 }
 
 func (r *TransactionRepository) GetUserTransactions(userMobile string) ([]models.Transaction, error) {
-	var transactions []models.Transaction
-	u10 := extractTenDigits(userMobile)
-	fromTail := r.tailTenExpr("transactions.from_mobile")
-	toTail := r.tailTenExpr("transactions.to_mobile")
+	variants := utils.MobileLookupVariants(userMobile)
+	if len(variants) == 0 {
+		return []models.Transaction{}, nil
+	}
 
+	var transactions []models.Transaction
 	err := r.personalOnlyScope(r.DB).
 		Select("transactions.*").
 		Where(
-			"transactions.from_mobile = ? OR transactions.to_mobile = ? OR "+fromTail+" = ? OR "+toTail+" = ?",
-			userMobile, userMobile, u10, u10,
+			"transactions.from_mobile IN ? OR transactions.to_mobile IN ?",
+			variants, variants,
 		).
 		Order("transactions.transaction_date DESC").
 		Find(&transactions).Error
@@ -123,6 +119,79 @@ func (r *TransactionRepository) CreateEditLog(log *models.TransactionEditLog) er
 	return r.DB.Create(log).Error
 }
 
+// HideFriend records a one-directional hidden-friend preference for userMobile
+// without touching transaction rows or affecting friendMobile's dashboard.
+func (r *TransactionRepository) HideFriend(userMobile, friendMobile string) error {
+	normUser := utils.NormalizeMobile(userMobile)
+	normFriend := utils.NormalizeMobile(friendMobile)
+	if normUser == "" || normFriend == "" {
+		return nil
+	}
+	if !r.DB.Migrator().HasTable(&models.RemovedFriend{}) {
+		if err := r.DB.AutoMigrate(&models.RemovedFriend{}); err != nil {
+			return err
+		}
+	}
+
+	now := time.Now()
+	var existing models.RemovedFriend
+	err := r.DB.Where("user_mobile = ? AND friend_mobile = ?", normUser, normFriend).
+		First(&existing).Error
+	if err == nil {
+		return r.DB.Model(&existing).Update("removed_at", now).Error
+	}
+
+	entry := models.RemovedFriend{
+		UserMobile:   normUser,
+		FriendMobile: normFriend,
+		RemovedAt:    now,
+	}
+	return r.DB.Create(&entry).Error
+}
+
+// UnhideFriendPair removes hidden-friend markers between two mobiles in either
+// direction (used when new personal transactions are created).
+func (r *TransactionRepository) UnhideFriendPair(mobileA, mobileB string) error {
+	normA := utils.NormalizeMobile(mobileA)
+	normB := utils.NormalizeMobile(mobileB)
+	if normA == "" || normB == "" {
+		return nil
+	}
+	if !r.DB.Migrator().HasTable(&models.RemovedFriend{}) {
+		return nil
+	}
+	return r.DB.Where(
+		"(user_mobile = ? AND friend_mobile = ?) OR (user_mobile = ? AND friend_mobile = ?)",
+		normA, normB,
+		normB, normA,
+	).Delete(&models.RemovedFriend{}).Error
+}
+
+// GetHiddenFriendsMap returns normalized friendMobile -> removedAt solely for
+// userMobile so removals stay scoped to the user who removed the contact.
+func (r *TransactionRepository) GetHiddenFriendsMap(userMobile string) (map[string]time.Time, error) {
+	hidden := make(map[string]time.Time)
+	if !r.DB.Migrator().HasTable(&models.RemovedFriend{}) {
+		return hidden, nil
+	}
+	variants := utils.MobileLookupVariants(userMobile)
+	if len(variants) == 0 {
+		return hidden, nil
+	}
+
+	var rows []models.RemovedFriend
+	if err := r.DB.Where("user_mobile IN ?", variants).Find(&rows).Error; err != nil {
+		return hidden, err
+	}
+	for _, row := range rows {
+		key := utils.NormalizeMobile(row.FriendMobile)
+		if key != "" {
+			hidden[key] = row.RemovedAt
+		}
+	}
+	return hidden, nil
+}
+
 func (r *TransactionRepository) GetEditLogs(transactionID uint) ([]models.TransactionEditLog, error) {
 	var logs []models.TransactionEditLog
 	err := r.DB.Where("transaction_id = ?", transactionID).Order("created_at DESC").Find(&logs).Error
@@ -135,16 +204,19 @@ func (r *TransactionRepository) GetDashboardData(mobile string) (
 	count int64,
 	err error,
 ) {
+	variants := utils.MobileLookupVariants(mobile)
+	if len(variants) == 0 {
+		return
+	}
+
 	var transactions []models.Transaction
 	u10 := extractTenDigits(mobile)
-	fromTail := r.tailTenExpr("transactions.from_mobile")
-	toTail := r.tailTenExpr("transactions.to_mobile")
 
 	err = r.personalOnlyScope(r.DB).
 		Select("transactions.*").
 		Where(
-			"transactions.from_mobile = ? OR transactions.to_mobile = ? OR "+fromTail+" = ? OR "+toTail+" = ?",
-			mobile, mobile, u10, u10,
+			"transactions.from_mobile IN ? OR transactions.to_mobile IN ?",
+			variants, variants,
 		).
 		Find(&transactions).Error
 
@@ -199,24 +271,7 @@ func (r *TransactionRepository) GetTransactionsByMobile(
 	userMobile string,
 	contactMobile string,
 ) ([]models.Transaction, error) {
-	var transactions []models.Transaction
-	u10 := extractTenDigits(userMobile)
-	c10 := extractTenDigits(contactMobile)
-	fromTail := r.tailTenExpr("transactions.from_mobile")
-	toTail := r.tailTenExpr("transactions.to_mobile")
-
-	err := r.personalOnlyScope(r.DB).
-		Select("transactions.*").
-		Where(
-			"((transactions.from_mobile = ? OR "+fromTail+" = ?) AND (transactions.to_mobile = ? OR "+toTail+" = ?)) OR "+
-				"((transactions.from_mobile = ? OR "+fromTail+" = ?) AND (transactions.to_mobile = ? OR "+toTail+" = ?))",
-			userMobile, u10, contactMobile, c10,
-			contactMobile, c10, userMobile, u10,
-		).
-		Order("transactions.transaction_date DESC").
-		Find(&transactions).Error
-
-	return transactions, err
+	return r.GetTransactionsBetween(userMobile, contactMobile)
 }
 
 func (r *TransactionRepository) Archive(id uint) error {

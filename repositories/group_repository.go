@@ -50,13 +50,14 @@ func (r *GroupRepository) Create(group *models.Group) error {
 }
 
 func (r *GroupRepository) GetUserGroups(userMobile string) ([]models.Group, error) {
-	var groupIDs []uint
+	variants := utils.MobileLookupVariants(userMobile)
+	if len(variants) == 0 {
+		return []models.Group{}, nil
+	}
 
-	// Members may be stored with a country code while the JWT carries a bare
-	// 10-digit number, so match on both forms or the user sees no groups.
+	var groupIDs []uint
 	err := r.DB.Model(&models.GroupMember{}).
-		Where("user_mobile = ? OR RIGHT(user_mobile, 10) = ?",
-			userMobile, utils.NormalizeMobile(userMobile)).
+		Where("user_mobile IN ?", variants).
 		Pluck("group_id", &groupIDs).Error
 
 	if err != nil {

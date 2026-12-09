@@ -23,7 +23,7 @@ type CompleteGoogleSignupRequest struct {
 	Email    string `json:"email" binding:"required,email"`
 	FullName string `json:"full_name" binding:"required"`
 	Mobile   string `json:"mobile" binding:"required,len=10,numeric"`
-	MPIN     string `json:"mpin" binding:"required,len=4,numeric"`
+	MPIN     string `json:"mpin" binding:"omitempty,len=4,numeric"`
 }
 
 type SignupVerifyRequest struct {

@@ -1,5 +1,7 @@
 package utils
 
+import "strings"
+
 // NormalizeMobile reduces a phone number to its last 10 digits, stripping country
 // codes, spaces and punctuation. Numbers reach the API in a mix of formats
 // ("+91 98765 43210", "09876543210", "9876543210"), so comparisons and map keys
@@ -15,6 +17,40 @@ func NormalizeMobile(mobile string) string {
 		return string(digits[len(digits)-10:])
 	}
 	return string(digits)
+}
+
+// MobileLookupVariants returns deduplicated exact mobile representations for
+// index-backed SQL `IN (...)` queries, avoiding unindexed `LIKE '%...'` or
+// `RIGHT(...)` full table scans.
+func MobileLookupVariants(mobile string) []string {
+	trimmed := strings.TrimSpace(mobile)
+	if trimmed == "" {
+		return nil
+	}
+
+	seen := make(map[string]struct{}, 5)
+	variants := make([]string, 0, 5)
+	add := func(v string) {
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			variants = append(variants, v)
+		}
+	}
+
+	add(trimmed)
+	clean := NormalizeMobile(trimmed)
+	if clean != "" {
+		add(clean)
+		if len(clean) == 10 {
+			add("+91" + clean)
+			add("91" + clean)
+			add("0" + clean)
+		}
+	}
+	return variants
 }
 
 // SameMobile reports whether two numbers refer to the same subscriber once

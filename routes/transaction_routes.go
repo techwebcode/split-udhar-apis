@@ -23,6 +23,10 @@ func TransactionRoutes(router *gin.RouterGroup, db *gorm.DB) {
 
 		transactions.GET("/dashboard", controller.Dashboard)
 
+		transactions.GET("/friends/removed", controller.GetRemovedFriends)
+
+		transactions.POST("/friends/remove", controller.RemoveFriend)
+
 		transactions.GET("/logs/:id", controller.GetEditLogs)
 
 		transactions.GET("/:mobile", controller.GetHistory)

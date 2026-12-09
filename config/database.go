@@ -25,6 +25,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&models.GroupExpenseEditLog{},
 		&models.UserDevice{},
 		&models.NotificationOutbox{},
+		&models.RemovedFriend{},
 	); err != nil {
 		return err
 	}
@@ -58,7 +59,6 @@ func ConnectDB() (*gorm.DB, error) {
 		os.Getenv("DB_PORT"),
 		os.Getenv("DB_NAME"),
 	)
-
 	db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{})
 	if err != nil {
 		return nil, err

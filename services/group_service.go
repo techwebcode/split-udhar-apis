@@ -355,21 +355,41 @@ func (s *GroupService) GetUserGroups(userMobile string) ([]models.Group, error) 
 		return nil, err
 	}
 
+	unlinkedMobiles := make([]string, 0)
 	for gIdx := range groups {
 		s.populateGroupImageURL(&groups[gIdx])
 		for mIdx := range groups[gIdx].Members {
 			m := &groups[gIdx].Members[mIdx]
-			if m.UserID == nil {
-				cleanMob := utils.NormalizeMobile(m.UserMobile)
-				if regUser, err := s.userRepo.GetByMobile(cleanMob); err == nil && regUser != nil && regUser.ID > 0 {
-					m.UserID = &regUser.ID
-					m.UserName = regUser.FullName
-					_ = s.db.Model(&models.GroupMember{}).
-						Where("id = ?", m.ID).
-						Updates(map[string]interface{}{
-							"user_id":   m.UserID,
-							"user_name": m.UserName,
-						}).Error
+			if m.UserID == nil && m.UserMobile != "" {
+				unlinkedMobiles = append(unlinkedMobiles, m.UserMobile)
+			}
+		}
+	}
+
+	if len(unlinkedMobiles) > 0 {
+		regUsers, err := s.userRepo.GetByMobiles(unlinkedMobiles)
+		if err == nil && len(regUsers) > 0 {
+			for gIdx := range groups {
+				for mIdx := range groups[gIdx].Members {
+					m := &groups[gIdx].Members[mIdx]
+					if m.UserID != nil {
+						continue
+					}
+					cleanMob := utils.NormalizeMobile(m.UserMobile)
+					regUser := regUsers[cleanMob]
+					if regUser == nil {
+						regUser = regUsers[m.UserMobile]
+					}
+					if regUser != nil && regUser.ID > 0 {
+						m.UserID = &regUser.ID
+						m.UserName = regUser.FullName
+						_ = s.db.Model(&models.GroupMember{}).
+							Where("id = ?", m.ID).
+							Updates(map[string]interface{}{
+								"user_id":   m.UserID,
+								"user_name": m.UserName,
+							}).Error
+					}
 				}
 			}
 		}
@@ -393,12 +413,23 @@ func (s *GroupService) GetGroupDetails(groupID uint, userMobile string) (*models
 	}
 
 	// Self-healing / synchronization check:
-	// Verify if any members now belong to registered users whose user_id is unset
-	// or whose display name should reflect the latest database profile name.
+	// Resolve all group member mobiles in one indexed batch query instead of N+1 scans.
+	memberMobiles := make([]string, 0, len(group.Members))
+	for i := range group.Members {
+		if group.Members[i].UserMobile != "" {
+			memberMobiles = append(memberMobiles, group.Members[i].UserMobile)
+		}
+	}
+	regUsers, _ := s.userRepo.GetByMobiles(memberMobiles)
+
 	for i := range group.Members {
 		m := &group.Members[i]
 		cleanMob := utils.NormalizeMobile(m.UserMobile)
-		if regUser, err := s.userRepo.GetByMobile(cleanMob); err == nil && regUser != nil && regUser.ID > 0 {
+		regUser := regUsers[cleanMob]
+		if regUser == nil {
+			regUser = regUsers[m.UserMobile]
+		}
+		if regUser != nil && regUser.ID > 0 {
 			needsUpdate := false
 			if m.UserID == nil || *m.UserID != regUser.ID {
 				m.UserID = &regUser.ID

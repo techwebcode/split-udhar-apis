@@ -58,7 +58,7 @@ func (a *AuthController) CheckMobile(c *gin.Context) {
 		return
 	}
 
-	exists, user, err := a.Service.CheckMobile(req.Mobile)
+	exists, user, err := a.Service.CheckMobile(req.Mobile, req.Region, req.CountryCode)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"success": false,

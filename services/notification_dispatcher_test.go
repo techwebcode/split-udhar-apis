@@ -22,6 +22,9 @@ func setupDispatcherTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("failed to open sqlite test db: %v", err)
 	}
+	if sqlDB, err := db.DB(); err == nil && sqlDB != nil {
+		sqlDB.SetMaxOpenConns(1)
+	}
 
 	if err := db.AutoMigrate(&models.NotificationOutbox{}, &models.User{}, &models.UserDevice{}); err != nil {
 		t.Fatalf("failed to migrate schema: %v", err)

@@ -6,10 +6,13 @@ import (
 	"os"
 	"split-udhar-apis/migrations"
 	"split-udhar-apis/models"
+	"strconv"
+	"time"
 
 	"github.com/joho/godotenv"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func AutoMigrate(db *gorm.DB) error {
@@ -23,6 +26,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&models.GroupMember{},
 		&models.GroupExpense{},
 		&models.GroupExpenseEditLog{},
+		&models.GroupInvite{},
 		&models.UserDevice{},
 		&models.NotificationOutbox{},
 		&models.RemovedFriend{},
@@ -30,7 +34,13 @@ func AutoMigrate(db *gorm.DB) error {
 		return err
 	}
 
+	if err := migrations.MigratePhonesToE164(db); err != nil {
+		return err
+	}
 	if err := migrations.EnsureGroupExpensesCursorIndex(db); err != nil {
+		return err
+	}
+	if err := migrations.EnsurePerformanceIndexes(db); err != nil {
 		return err
 	}
 
@@ -59,9 +69,35 @@ func ConnectDB() (*gorm.DB, error) {
 		os.Getenv("DB_PORT"),
 		os.Getenv("DB_NAME"),
 	)
-	db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{})
+	slowThreshold := 500 * time.Millisecond
+	if raw := os.Getenv("DB_SLOW_QUERY_THRESHOLD_MS"); raw != "" {
+		if ms, parseErr := strconv.Atoi(raw); parseErr == nil && ms > 0 {
+			slowThreshold = time.Duration(ms) * time.Millisecond
+		}
+	}
+
+	gormLogger := logger.New(
+		log.New(os.Stdout, "\r\n", log.LstdFlags),
+		logger.Config{
+			SlowThreshold:             slowThreshold,
+			LogLevel:                  logger.Warn,
+			IgnoreRecordNotFoundError: true,
+			Colorful:                  false,
+		},
+	)
+
+	db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{
+		Logger: gormLogger,
+	})
 	if err != nil {
 		return nil, err
+	}
+
+	if sqlDB, poolErr := db.DB(); poolErr == nil && sqlDB != nil {
+		sqlDB.SetMaxIdleConns(25)
+		sqlDB.SetMaxOpenConns(50)
+		sqlDB.SetConnMaxLifetime(30 * time.Minute)
+		sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 	}
 
 	DB = db

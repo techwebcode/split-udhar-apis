@@ -531,3 +531,99 @@ func (g *GroupController) RemoveGroupImage(c *gin.Context) {
 		"message": "Group picture removed successfully",
 	})
 }
+
+func (g *GroupController) InviteMember(c *gin.Context) {
+	groupID, err := strconv.ParseUint(c.Param("id"), 10, 32)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid group ID"})
+		return
+	}
+
+	var req dto.GroupInviteRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+
+	userMobile := c.GetString("mobile")
+	invite, err := g.Service.InviteMember(uint(groupID), userMobile, req)
+	if err != nil {
+		status := http.StatusBadRequest
+		if err.Error() == "only group members can send invitations" {
+			status = http.StatusForbidden
+		}
+		c.JSON(status, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusCreated, gin.H{
+		"success": true,
+		"message": "Group invitation sent",
+		"data":    invite,
+	})
+}
+
+func (g *GroupController) GetPendingInvites(c *gin.Context) {
+	userMobile := c.GetString("mobile")
+	invites, err := g.Service.GetPendingInvites(userMobile)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data":    invites,
+	})
+}
+
+func (g *GroupController) AcceptInvite(c *gin.Context) {
+	inviteID, err := strconv.ParseUint(c.Param("invite_id"), 10, 32)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid invite ID"})
+		return
+	}
+
+	userMobile := c.GetString("mobile")
+	group, err := g.Service.AcceptInvite(uint(inviteID), userMobile)
+	if err != nil {
+		status := http.StatusBadRequest
+		if err.Error() == "unauthorized to accept this invitation" {
+			status = http.StatusForbidden
+		} else if err.Error() == "invitation not found" {
+			status = http.StatusNotFound
+		}
+		c.JSON(status, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "Group invitation accepted",
+		"data":    group,
+	})
+}
+
+func (g *GroupController) DeclineInvite(c *gin.Context) {
+	inviteID, err := strconv.ParseUint(c.Param("invite_id"), 10, 32)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid invite ID"})
+		return
+	}
+
+	userMobile := c.GetString("mobile")
+	if err := g.Service.DeclineInvite(uint(inviteID), userMobile); err != nil {
+		status := http.StatusBadRequest
+		if err.Error() == "unauthorized to decline this invitation" {
+			status = http.StatusForbidden
+		} else if err.Error() == "invitation not found" {
+			status = http.StatusNotFound
+		}
+		c.JSON(status, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "Group invitation declined",
+	})
+}

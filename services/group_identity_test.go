@@ -100,11 +100,11 @@ func TestGroupMemberIdentityAndRegistrationLinking(t *testing.T) {
 
 	for i := range group.Members {
 		m := &group.Members[i]
-		if m.UserMobile == "9000000001" {
+		if m.UserMobile == "+919000000001" {
 			creatorMember = m
-		} else if m.UserMobile == "9876543210" {
+		} else if m.UserMobile == "+919876543210" {
 			rahulMember = m
-		} else if m.UserMobile == "9111111111" {
+		} else if m.UserMobile == "+919111111111" {
 			priyaMember = m
 		}
 	}
@@ -164,7 +164,7 @@ func TestGroupMemberIdentityAndRegistrationLinking(t *testing.T) {
 
 	var reloadedPriya *models.GroupMember
 	for i := range reloadedGroup.Members {
-		if reloadedGroup.Members[i].UserMobile == "9111111111" {
+		if reloadedGroup.Members[i].UserMobile == "+919111111111" {
 			reloadedPriya = &reloadedGroup.Members[i]
 		}
 	}

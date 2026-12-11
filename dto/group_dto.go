@@ -9,8 +9,10 @@ type CreateGroupRequest struct {
 }
 
 type GroupMemberReq struct {
-	Mobile string `json:"mobile" binding:"required"`
-	Name   string `json:"name"`
+	Mobile      string `json:"mobile" binding:"required"`
+	CountryCode string `json:"country_code"`
+	Region      string `json:"region"`
+	Name        string `json:"name"`
 }
 
 type AddGroupExpenseRequest struct {
@@ -36,6 +38,13 @@ type UpdateGroupExpenseRequest struct {
 type UpdateGroupRequest struct {
 	Name        string `json:"name" binding:"required"`
 	Description string `json:"description"`
+}
+
+type GroupInviteRequest struct {
+	Mobile      string `json:"mobile"`
+	CountryCode string `json:"country_code"`
+	Region      string `json:"region"`
+	Email       string `json:"email"`
 }
 
 type GroupImageResponse struct {

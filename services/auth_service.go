@@ -163,15 +163,35 @@ func (s *AuthService) GoogleAuth(idToken string) (*GoogleAuthResult, error) {
 	}, nil
 }
 
+func resolveSignupCurrency(raw string) string {
+	code := strings.ToUpper(strings.TrimSpace(raw))
+	if models.IsValidCurrency(code) {
+		return code
+	}
+	return models.CurrencyINR
+}
+
+func firstRegionHint(hints ...string) string {
+	for _, h := range hints {
+		if trimmed := strings.TrimSpace(h); trimmed != "" {
+			return trimmed
+		}
+	}
+	return utils.DefaultPhoneRegion
+}
+
 func (s *AuthService) CompleteGoogleSignup(req dto.CompleteGoogleSignupRequest) (string, string, *models.User, error) {
 	email := strings.ToLower(strings.TrimSpace(req.Email))
 	googleID := strings.TrimSpace(req.GoogleID)
 	fullName := strings.TrimSpace(req.FullName)
-	mobile := strings.TrimSpace(req.Mobile)
 	mpin := strings.TrimSpace(req.MPIN)
 
-	if email == "" || googleID == "" || fullName == "" || len(mobile) != 10 {
+	if email == "" || googleID == "" || fullName == "" {
 		return "", "", nil, errors.New("all fields (name, email, mobile) are required")
+	}
+	mobile, err := utils.NormalizeToE164(req.Mobile, firstRegionHint(req.Region, req.CountryCode))
+	if err != nil {
+		return "", "", nil, errors.New("valid mobile number with country code is required")
 	}
 	if mpin != "" && len(mpin) != 4 {
 		return "", "", nil, errors.New("mpin must be 4 digits when provided")
@@ -195,12 +215,20 @@ func (s *AuthService) CompleteGoogleSignup(req dto.CompleteGoogleSignupRequest) 
 		user, _ = s.UserRepo.GetByEmail(email)
 	}
 
+	if existingByMobile, err := s.UserRepo.GetByMobile(mobile); err == nil && existingByMobile != nil && (user == nil || existingByMobile.ID != user.ID) {
+		return "", "", nil, errors.New("mobile number is already registered with another account")
+	}
+
 	if user != nil {
+		wasIncomplete := strings.TrimSpace(user.Mobile) == ""
 		user.FullName = fullName
 		user.Mobile = mobile
 		user.GoogleID = googleID
 		user.AuthProvider = "google"
 		user.IsVerified = true
+		if req.PreferredCurrency != "" && (wasIncomplete || user.PreferredCurrency == "") {
+			user.PreferredCurrency = resolveSignupCurrency(req.PreferredCurrency)
+		}
 		if len(hashedMPIN) > 0 {
 			user.MPIN = string(hashedMPIN)
 			user.MPINFailedAttempts = 0
@@ -212,13 +240,14 @@ func (s *AuthService) CompleteGoogleSignup(req dto.CompleteGoogleSignupRequest) 
 		}
 	} else {
 		newUser := models.User{
-			FullName:     fullName,
-			Email:        email,
-			Mobile:       mobile,
-			GoogleID:     googleID,
-			AuthProvider: "google",
-			IsVerified:   true,
-			MPIN:         string(hashedMPIN),
+			FullName:          fullName,
+			Email:             email,
+			Mobile:            mobile,
+			GoogleID:          googleID,
+			AuthProvider:      "google",
+			IsVerified:        true,
+			PreferredCurrency: resolveSignupCurrency(req.PreferredCurrency),
+			MPIN:              string(hashedMPIN),
 		}
 
 		if err := s.UserRepo.Create(&newUser); err != nil {
@@ -258,13 +287,21 @@ func (s *AuthService) CheckEmail(email string) (bool, error) {
 
 // -------------------- CHECK MOBILE --------------------
 
-func (s *AuthService) CheckMobile(mobile string) (bool, *models.User, error) {
+func (s *AuthService) CheckMobile(mobile string, regionHint ...string) (bool, *models.User, error) {
 	cleanMobile := strings.TrimSpace(mobile)
 	if cleanMobile == "" {
 		return false, nil, errors.New("mobile is required")
 	}
 
-	existingUser, err := s.UserRepo.GetByMobile(cleanMobile)
+	normMobile, err := utils.NormalizeToE164(cleanMobile, firstRegionHint(regionHint...))
+	if err != nil {
+		normMobile = utils.NormalizeMobile(cleanMobile, firstRegionHint(regionHint...))
+	}
+	if normMobile == "" {
+		return false, nil, errors.New("valid mobile number is required")
+	}
+
+	existingUser, err := s.UserRepo.GetByMobile(normMobile)
 	if err != nil {
 		return false, nil, err
 	}
@@ -278,7 +315,11 @@ func (s *AuthService) CheckMobile(mobile string) (bool, *models.User, error) {
 
 func (s *AuthService) Signup(req dto.SignupRequest) error {
 	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
-	req.Mobile = strings.TrimSpace(req.Mobile)
+	normalizedMobile, err := utils.NormalizeToE164(req.Mobile, firstRegionHint(req.Region, req.CountryCode))
+	if err != nil {
+		return err
+	}
+	req.Mobile = normalizedMobile
 
 	if existingUser, err := s.UserRepo.GetByEmail(req.Email); err == nil && existingUser != nil {
 		return errors.New("email already registered")
@@ -291,9 +332,10 @@ func (s *AuthService) Signup(req dto.SignupRequest) error {
 	otp := utils.GenerateOTP()
 
 	pending := models.PendingUser{
-		FullName: req.FullName,
-		Email:    req.Email,
-		Mobile:   req.Mobile,
+		FullName:          req.FullName,
+		Email:             req.Email,
+		Mobile:            req.Mobile,
+		PreferredCurrency: resolveSignupCurrency(req.PreferredCurrency),
 	}
 
 	if err := s.PendingRepo.CreateOrUpdate(&pending); err != nil {
@@ -338,11 +380,16 @@ func (s *AuthService) VerifySignup(req dto.SignupVerifyRequest) (string, string,
 		return "", "", nil, err
 	}
 
+	normMobile := utils.NormalizeMobile(pending.Mobile)
+	if normMobile == "" {
+		normMobile = pending.Mobile
+	}
 	user := models.User{
-		FullName:   pending.FullName,
-		Email:      pending.Email,
-		Mobile:     pending.Mobile,
-		IsVerified: true,
+		FullName:          pending.FullName,
+		Email:             pending.Email,
+		Mobile:            normMobile,
+		PreferredCurrency: resolveSignupCurrency(pending.PreferredCurrency),
+		IsVerified:        true,
 	}
 
 	if err := s.UserRepo.Create(&user); err != nil {

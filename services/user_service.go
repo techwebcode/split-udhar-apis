@@ -59,12 +59,16 @@ func (s *UserService) UpdateProfile(userID uint, req dto.UpdateProfileRequest) e
 		user.FullName = req.FullName
 	}
 
-	if req.Mobile != "" {
-		existingUser, err := s.UserRepo.GetByMobile(req.Mobile)
+	if strings.TrimSpace(req.Mobile) != "" {
+		normMobile, err := utils.NormalizeToE164(req.Mobile, firstRegionHint(req.Region, req.CountryCode))
+		if err != nil {
+			return err
+		}
+		existingUser, err := s.UserRepo.GetByMobile(normMobile)
 		if err == nil && existingUser != nil && existingUser.ID != userID {
 			return errors.New("mobile number is already registered with another account")
 		}
-		user.Mobile = req.Mobile
+		user.Mobile = normMobile
 	}
 
 	if req.PreferredCurrency != "" {

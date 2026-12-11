@@ -4,14 +4,18 @@ import "testing"
 
 func TestNormalizeMobile(t *testing.T) {
 	cases := map[string]string{
-		"9876543210":        "9876543210",
-		"+919876543210":     "9876543210",
-		"+91 98765 43210":   "9876543210",
-		"09876543210":       "9876543210",
-		"(+91)-98765-43210": "9876543210",
-		"12345":             "12345", // too short to trim, returned as digits
+		"9876543210":        "+919876543210",
+		"+919876543210":     "+919876543210",
+		"+91 98765 43210":   "+919876543210",
+		"09876543210":       "+919876543210",
+		"919876543210":      "+919876543210",
+		"(+91)-98765-43210": "+919876543210",
+		"+1 (415) 555-0199": "+14155550199",
+		"+44 7700 900123":   "+447700900123",
+		"12345":             "12345", // too short for E.164, returned as digits fallback
 		"":                  "",
 		"abc":               "",
+		"user@example.com":  "",
 	}
 
 	for in, want := range cases {
@@ -21,11 +25,44 @@ func TestNormalizeMobile(t *testing.T) {
 	}
 }
 
+func TestNormalizeToE164AndRegionHints(t *testing.T) {
+	cases := []struct {
+		raw    string
+		region string
+		want   string
+		ok     bool
+	}{
+		{"9876543210", "IN", "+919876543210", true},
+		{"4155550199", "US", "+14155550199", true},
+		{"4155550199", "+1", "+14155550199", true},
+		{"07700 900123", "GB", "+447700900123", true},
+		{"+447700900123", "IN", "+447700900123", true},
+		{"0014155550199", "IN", "+14155550199", true},
+		{"12345", "IN", "", false},
+		{"abc", "US", "", false},
+	}
+
+	for _, tc := range cases {
+		got, err := NormalizeToE164(tc.raw, tc.region)
+		if tc.ok {
+			if err != nil || got != tc.want {
+				t.Errorf("NormalizeToE164(%q, %q) = (%q, %v), want (%q, nil)", tc.raw, tc.region, got, err, tc.want)
+			}
+			if !IsValidE164(got) {
+				t.Errorf("IsValidE164(%q) = false, want true", got)
+			}
+		} else if err == nil {
+			t.Errorf("NormalizeToE164(%q, %q) succeeded with %q, want error", tc.raw, tc.region, got)
+		}
+	}
+}
+
 func TestSameMobile(t *testing.T) {
 	same := [][2]string{
 		{"9876543210", "+919876543210"},
 		{"+91 98765 43210", "09876543210"},
 		{"9876543210", "9876543210"},
+		{"+1 415 555 0199", "+14155550199"},
 	}
 	for _, pair := range same {
 		if !SameMobile(pair[0], pair[1]) {
@@ -35,6 +72,7 @@ func TestSameMobile(t *testing.T) {
 
 	different := [][2]string{
 		{"9876543210", "9876543211"},
+		{"+14155550199", "+914155550199"}, // different country calling codes must never collide
 		{"9876543210", ""},
 		{"", "9876543210"},
 		{"abc", "def"}, // no digits on either side

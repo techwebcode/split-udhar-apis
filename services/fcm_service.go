@@ -54,9 +54,9 @@ func (s *FCMService) SaveFCMToken(userMobile string, userID uint, req dto.SaveFC
 	}
 
 	authoritativeUserID := user.ID
-	authoritativeMobile := user.Mobile
+	authoritativeMobile := utils.NormalizeMobile(user.Mobile)
 	if authoritativeMobile == "" {
-		authoritativeMobile = userMobile
+		authoritativeMobile = utils.NormalizeMobile(userMobile)
 	}
 
 	device := models.UserDevice{

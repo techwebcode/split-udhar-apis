@@ -61,26 +61,26 @@ func TestUserRepository_GetByMobileAndGetByMobilesIndexedVariants(t *testing.T) 
 	if err != nil {
 		t.Fatalf("batch lookup failed: %v", err)
 	}
-	if batch["9161826834"] == nil || batch["9161826834"].FullName != "Alice" {
-		t.Fatalf("expected Alice in batch map, got %+v", batch["9161826834"])
+	if batch["+919161826834"] == nil || batch["+919161826834"].FullName != "Alice" {
+		t.Fatalf("expected Alice in batch map, got %+v", batch["+919161826834"])
 	}
-	if batch["6394485721"] == nil || batch["6394485721"].FullName != "Bob" {
-		t.Fatalf("expected Bob in batch map, got %+v", batch["6394485721"])
+	if batch["+916394485721"] == nil || batch["+916394485721"].FullName != "Bob" {
+		t.Fatalf("expected Bob in batch map, got %+v", batch["+916394485721"])
 	}
-	if batch["7607063760"] == nil || batch["7607063760"].FullName != "Charlie" {
-		t.Fatalf("expected Charlie in batch map, got %+v", batch["7607063760"])
+	if batch["+917607063760"] == nil || batch["+917607063760"].FullName != "Charlie" {
+		t.Fatalf("expected Charlie in batch map, got %+v", batch["+917607063760"])
 	}
-	if batch["9999999999"] != nil {
-		t.Fatalf("expected unregistered mobile to be absent, got %+v", batch["9999999999"])
+	if batch["+919999999999"] != nil || batch["9999999999"] != nil {
+		t.Fatalf("expected unregistered mobile to be absent, got %+v", batch["+919999999999"])
 	}
 
 	// Verify repeat calls use in-memory cache (0 DB hits) and Create invalidates cache cleanly
-	if err := db.Exec("UPDATE users SET full_name = 'Alice Updated Raw' WHERE mobile = '9161826834'").Error; err != nil {
+	if err := db.Exec("UPDATE users SET full_name = 'Alice Updated Raw' WHERE mobile = '+919161826834'").Error; err != nil {
 		t.Fatalf("raw sql update failed: %v", err)
 	}
 	cachedBatch, err := repo.GetByMobiles([]string{"9161826834"})
-	if err != nil || cachedBatch["9161826834"] == nil || cachedBatch["9161826834"].FullName != "Alice" {
-		t.Fatalf("expected cached Alice before TTL expiry, got %+v err=%v", cachedBatch["9161826834"], err)
+	if err != nil || cachedBatch["+919161826834"] == nil || cachedBatch["+919161826834"].FullName != "Alice" {
+		t.Fatalf("expected cached Alice before TTL expiry, got %+v err=%v", cachedBatch["+919161826834"], err)
 	}
 
 	newUser := models.User{FullName: "Diana", Email: "diana@example.com", Mobile: "8888777766"}
@@ -88,7 +88,7 @@ func TestUserRepository_GetByMobileAndGetByMobilesIndexedVariants(t *testing.T) 
 		t.Fatalf("create failed: %v", err)
 	}
 	refreshedBatch, err := repo.GetByMobiles([]string{"8888777766"})
-	if err != nil || refreshedBatch["8888777766"] == nil || refreshedBatch["8888777766"].FullName != "Diana" {
-		t.Fatalf("expected Diana immediately after Create cache invalidation, got %+v err=%v", refreshedBatch["8888777766"], err)
+	if err != nil || refreshedBatch["+918888777766"] == nil || refreshedBatch["+918888777766"].FullName != "Diana" {
+		t.Fatalf("expected Diana immediately after Create cache invalidation, got %+v err=%v", refreshedBatch["+918888777766"], err)
 	}
 }

@@ -1,7 +1,6 @@
 package repositories
 
 import (
-	"errors"
 	"math"
 	"time"
 
@@ -10,6 +9,14 @@ import (
 	"split-udhar-apis/utils"
 
 	"gorm.io/gorm"
+)
+
+const (
+	groupSelectColumns        = "id, created_at, updated_at, deleted_at, name, description, created_by, group_image_key"
+	groupMemberSelectColumns  = "id, created_at, updated_at, deleted_at, group_id, user_id, user_mobile, user_name, balance"
+	groupExpenseSelectColumns = "id, created_at, updated_at, deleted_at, group_id, description, amount, payer_mobile, payer_name, created_by, kind, receiver_mobile, split_with, expense_date, is_edited, previous_amount, previous_desc, edited_at, is_deleted, deleted_at_time, deleted_by"
+
+	DefaultGroupDetailsExpenseLimit = 50
 )
 
 // GroupExpensePageFilter specifies SQL filter, sort, and composite cursor bounds
@@ -50,14 +57,15 @@ func (r *GroupRepository) Create(group *models.Group) error {
 }
 
 func (r *GroupRepository) GetUserGroups(userMobile string) ([]models.Group, error) {
-	variants := utils.MobileLookupVariants(userMobile)
-	if len(variants) == 0 {
+	normMobile := utils.NormalizeMobile(userMobile)
+	if normMobile == "" {
 		return []models.Group{}, nil
 	}
 
 	var groupIDs []uint
 	err := r.DB.Model(&models.GroupMember{}).
-		Where("user_mobile IN ?", variants).
+		Distinct("group_id").
+		Where("user_mobile = ?", normMobile).
 		Pluck("group_id", &groupIDs).Error
 
 	if err != nil {
@@ -70,41 +78,45 @@ func (r *GroupRepository) GetUserGroups(userMobile string) ([]models.Group, erro
 
 	var groups []models.Group
 	err = r.DB.
+		Select(groupSelectColumns).
 		Preload("Members", func(db *gorm.DB) *gorm.DB {
-			return db.Where("deleted_at IS NULL")
-		}).
-		Preload("Expenses", func(db *gorm.DB) *gorm.DB {
-			return db.Where("deleted_at IS NULL AND is_deleted = false").Order("created_at DESC")
+			return db.Select(groupMemberSelectColumns).Where("deleted_at IS NULL")
 		}).
 		Where("id IN ?", groupIDs).
 		Order("created_at DESC").
 		Find(&groups).Error
+	if err != nil {
+		return nil, err
+	}
 
-	return groups, err
+	for i := range groups {
+		if groups[i].Expenses == nil {
+			groups[i].Expenses = []models.GroupExpense{}
+		}
+	}
+	return groups, nil
 }
 
 func (r *GroupRepository) GetByID(id uint) (*models.Group, error) {
 	var group models.Group
-	err := r.DB.
+	err := r.DB.Unscoped().
+		Select(groupSelectColumns).
 		Preload("Members", func(db *gorm.DB) *gorm.DB {
-			return db.Where("deleted_at IS NULL")
+			return db.Select(groupMemberSelectColumns).Where("deleted_at IS NULL")
 		}).
 		Preload("Expenses", func(db *gorm.DB) *gorm.DB {
-			return db.Where("deleted_at IS NULL AND is_deleted = false").Order("created_at DESC")
-		}).First(&group, id).Error
-
-	if err != nil && errors.Is(err, gorm.ErrRecordNotFound) {
-		err = r.DB.Unscoped().
-			Preload("Members", func(db *gorm.DB) *gorm.DB {
-				return db.Where("deleted_at IS NULL")
-			}).
-			Preload("Expenses", func(db *gorm.DB) *gorm.DB {
-				return db.Where("deleted_at IS NULL AND is_deleted = false").Order("created_at DESC")
-			}).First(&group, id).Error
-	}
+			return db.Select(groupExpenseSelectColumns).
+				Where("deleted_at IS NULL AND is_deleted = false").
+				Order("created_at DESC, id DESC").
+				Limit(DefaultGroupDetailsExpenseLimit)
+		}).
+		First(&group, id).Error
 
 	if err != nil {
 		return nil, err
+	}
+	if group.Expenses == nil {
+		group.Expenses = []models.GroupExpense{}
 	}
 	return &group, nil
 }
@@ -125,22 +137,36 @@ func (r *GroupRepository) GetAllWithRelations() ([]models.Group, error) {
 // SetMemberBalance overwrites a member's balance with an absolute value, as
 // opposed to UpdateMemberBalance which applies a relative delta.
 func (r *GroupRepository) SetMemberBalance(groupID uint, userMobile string, balance float64) error {
+	if norm := utils.NormalizeMobile(userMobile); norm != "" {
+		userMobile = norm
+	}
 	return r.DB.Model(&models.GroupMember{}).
 		Where("group_id = ? AND user_mobile = ?", groupID, userMobile).
 		Update("balance", balance).Error
 }
 
 func (r *GroupRepository) UpdateMemberBalance(groupID uint, userMobile string, delta float64) error {
+	if norm := utils.NormalizeMobile(userMobile); norm != "" {
+		userMobile = norm
+	}
 	return r.DB.Model(&models.GroupMember{}).
 		Where("group_id = ? AND user_mobile = ?", groupID, userMobile).
 		Update("balance", gorm.Expr("balance + ?", delta)).Error
 }
 
 func (r *GroupRepository) AddMember(member *models.GroupMember) error {
+	if member != nil {
+		if norm := utils.NormalizeMobile(member.UserMobile); norm != "" {
+			member.UserMobile = norm
+		}
+	}
 	return r.DB.Create(member).Error
 }
 
 func (r *GroupRepository) RemoveMember(groupID uint, userMobile string) error {
+	if norm := utils.NormalizeMobile(userMobile); norm != "" {
+		userMobile = norm
+	}
 	return r.DB.Where("group_id = ? AND user_mobile = ?", groupID, userMobile).
 		Delete(&models.GroupMember{}).Error
 }
@@ -207,8 +233,11 @@ func (r *GroupRepository) LinkUserToGroupMembers(user *models.User) error {
 		return nil
 	}
 	cleanMobile := utils.NormalizeMobile(user.Mobile)
+	if cleanMobile == "" {
+		cleanMobile = user.Mobile
+	}
 	return r.DB.Model(&models.GroupMember{}).
-		Where("user_mobile = ? OR user_mobile = ? OR user_mobile LIKE ?", user.Mobile, cleanMobile, "%"+cleanMobile).
+		Where("user_mobile = ?", cleanMobile).
 		Updates(map[string]interface{}{
 			"user_id":   user.ID,
 			"user_name": user.FullName,
@@ -221,27 +250,42 @@ func (r *GroupRepository) UpdateGroupImageKey(groupID uint, key string) error {
 	return r.DB.Model(&models.Group{}).Where("id = ?", groupID).Update("group_image_key", key).Error
 }
 
-// GetGroupMetaByID fetches a group and its active members without preloading all expenses.
+// GetGroupMetaByID fetches a single group and its active members without preloading expenses.
 func (r *GroupRepository) GetGroupMetaByID(id uint) (*models.Group, error) {
 	var group models.Group
-	err := r.DB.
+	err := r.DB.Unscoped().
+		Select(groupSelectColumns).
 		Preload("Members", func(db *gorm.DB) *gorm.DB {
-			return db.Where("deleted_at IS NULL")
+			return db.Select(groupMemberSelectColumns).Where("deleted_at IS NULL")
 		}).
 		First(&group, id).Error
-
-	if err != nil && errors.Is(err, gorm.ErrRecordNotFound) {
-		err = r.DB.Unscoped().
-			Preload("Members", func(db *gorm.DB) *gorm.DB {
-				return db.Where("deleted_at IS NULL")
-			}).
-			First(&group, id).Error
-	}
 
 	if err != nil {
 		return nil, err
 	}
 	return &group, nil
+}
+
+// GetRecentExpensesByGroupID loads the latest bounded active expenses strictly
+// for a single group_id using trimmed column selection.
+func (r *GroupRepository) GetRecentExpensesByGroupID(groupID uint, limit int) ([]models.GroupExpense, error) {
+	if limit <= 0 {
+		limit = DefaultGroupDetailsExpenseLimit
+	}
+	var expenses []models.GroupExpense
+	err := r.DB.
+		Select(groupExpenseSelectColumns).
+		Where("group_id = ? AND deleted_at IS NULL AND is_deleted = false", groupID).
+		Order("created_at DESC, id DESC").
+		Limit(limit).
+		Find(&expenses).Error
+	if err != nil {
+		return nil, err
+	}
+	if expenses == nil {
+		expenses = []models.GroupExpense{}
+	}
+	return expenses, nil
 }
 
 func (r *GroupRepository) applyGroupExpenseFilters(query *gorm.DB, filter GroupExpensePageFilter) *gorm.DB {
@@ -325,7 +369,7 @@ func (r *GroupRepository) GetGroupExpensesPaginated(filter GroupExpensePageFilte
 	}
 
 	var expenses []models.GroupExpense
-	if err := query.Limit(filter.Limit + 1).Find(&expenses).Error; err != nil {
+	if err := query.Select(groupExpenseSelectColumns).Limit(filter.Limit + 1).Find(&expenses).Error; err != nil {
 		return nil, err
 	}
 	return expenses, nil

@@ -7,7 +7,7 @@ type OTPVerification struct {
 
 	FullName string `gorm:"size:100"`
 	Email    string `gorm:"size:255;index"`
-	Mobile   string `gorm:"size:15"`
+	Mobile   string `gorm:"size:20"`
 
 	OTP string `gorm:"size:6"`
 

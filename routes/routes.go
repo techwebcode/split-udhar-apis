@@ -9,8 +9,29 @@ import (
 )
 
 func SetupRoutes(router *gin.Engine, db *gorm.DB) {
+	// Canonical versioned API routes (/api/v1/...)
+	v1 := router.Group("/api/v1")
+	v1.Use(middleware.APIVersionMiddleware(middleware.CurrentAPIVersion, false))
+	registerV1Routes(v1, db)
 
-	api := router.Group("/api")
+	// Legacy unversioned compatibility alias (/api/...) so older clients keep working.
+	legacyAPI := router.Group("/api")
+	legacyAPI.Use(middleware.APIVersionMiddleware(middleware.CurrentAPIVersion, true))
+	registerV1Routes(legacyAPI, db)
+}
+
+func registerV1Routes(api *gin.RouterGroup, db *gorm.DB) {
+	// API version metadata endpoint
+	api.GET("/version", func(c *gin.Context) {
+		c.JSON(200, gin.H{
+			"success": true,
+			"data": gin.H{
+				"api_version":        c.GetString("api_version"),
+				"current_version":    middleware.CurrentAPIVersion,
+				"supported_versions": middleware.SupportedAPIVersions,
+			},
+		})
+	})
 
 	// Public routes
 	AuthRoutes(api.Group("/auth"), db)
@@ -39,7 +60,8 @@ func SetupRoutes(router *gin.Engine, db *gorm.DB) {
 
 	protected.GET("/test", func(c *gin.Context) {
 		c.JSON(200, gin.H{
-			"success": true,
+			"success":     true,
+			"api_version": c.GetString("api_version"),
 			"user": gin.H{
 				"user_id": c.GetUint("user_id"),
 				"email":   c.GetString("email"),

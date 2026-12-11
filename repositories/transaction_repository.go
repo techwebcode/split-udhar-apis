@@ -3,10 +3,65 @@ package repositories
 import (
 	"split-udhar-apis/models"
 	"split-udhar-apis/utils"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"gorm.io/gorm"
 )
+
+type removedFriendsTableState struct {
+	once   sync.Once
+	mu     sync.Mutex
+	exists atomic.Bool
+}
+
+var removedFriendsTableStates sync.Map
+
+func (r *TransactionRepository) getRemovedFriendsState() *removedFriendsTableState {
+	var key any = r.DB
+	if r.DB != nil {
+		if sqlDB, err := r.DB.DB(); err == nil && sqlDB != nil {
+			key = sqlDB
+		} else if r.DB.ConnPool != nil {
+			key = r.DB.ConnPool
+		}
+	}
+	if cached, ok := removedFriendsTableStates.Load(key); ok {
+		return cached.(*removedFriendsTableState)
+	}
+	fresh := &removedFriendsTableState{}
+	actual, _ := removedFriendsTableStates.LoadOrStore(key, fresh)
+	return actual.(*removedFriendsTableState)
+}
+
+func (r *TransactionRepository) hasRemovedFriendsTable() bool {
+	if r.DB == nil {
+		return false
+	}
+	state := r.getRemovedFriendsState()
+	state.once.Do(func() {
+		state.exists.Store(r.DB.Migrator().HasTable(&models.RemovedFriend{}))
+	})
+	return state.exists.Load()
+}
+
+func (r *TransactionRepository) ensureRemovedFriendsTable() error {
+	if r.hasRemovedFriendsTable() {
+		return nil
+	}
+	state := r.getRemovedFriendsState()
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.exists.Load() {
+		return nil
+	}
+	if err := r.DB.AutoMigrate(&models.RemovedFriend{}); err != nil {
+		return err
+	}
+	state.exists.Store(true)
+	return nil
+}
 
 type TransactionRepository struct {
 	DB *gorm.DB
@@ -25,6 +80,14 @@ func (r *TransactionRepository) WithTx(tx *gorm.DB) *TransactionRepository {
 }
 
 func (r *TransactionRepository) Create(transaction *models.Transaction) error {
+	if transaction != nil {
+		if norm := utils.NormalizeMobile(transaction.FromMobile); norm != "" {
+			transaction.FromMobile = norm
+		}
+		if norm := utils.NormalizeMobile(transaction.ToMobile); norm != "" {
+			transaction.ToMobile = norm
+		}
+	}
 	return r.DB.Create(transaction).Error
 }
 
@@ -45,45 +108,112 @@ func (r *TransactionRepository) personalOnlyScope(db *gorm.DB) *gorm.DB {
 	)
 }
 
+// dashboardTxColumns projects only the transaction columns needed by the dashboard
+// and 1-on-1 ledger views, avoiding pulling unused audit/soft-delete columns.
+const dashboardTxColumns = "transactions.id, transactions.created_at, transactions.reference_id, transactions.from_mobile, transactions.to_mobile, transactions.type, transactions.amount, transactions.note, transactions.contact_name, transactions.expense_type, transactions.group_id, transactions.group_expense_id, transactions.status, transactions.transaction_date, transactions.created_by, transactions.is_archived, transactions.is_edited, transactions.is_deleted, transactions.previous_amount, transactions.previous_note, transactions.edited_at"
+
+// DashboardAggregate holds pre-aggregated personal ledger totals computed directly in SQL.
+type DashboardAggregate struct {
+	MaineDiya         float64 `gorm:"column:maine_diya" json:"maine_diya"`
+	MaineLiya         float64 `gorm:"column:maine_liya" json:"maine_liya"`
+	NetBalance        float64 `gorm:"column:net_balance" json:"net_balance"`
+	TotalTransactions int64   `gorm:"column:total_transactions" json:"total_transactions"`
+}
+
 func (r *TransactionRepository) GetTransactionsBetween(userMobile, otherMobile string) ([]models.Transaction, error) {
-	uVariants := utils.MobileLookupVariants(userMobile)
-	oVariants := utils.MobileLookupVariants(otherMobile)
-	if len(uVariants) == 0 || len(oVariants) == 0 {
+	normUser := utils.NormalizeMobile(userMobile)
+	normOther := utils.NormalizeMobile(otherMobile)
+	if normUser == "" || normOther == "" {
 		return []models.Transaction{}, nil
 	}
 
 	var transactions []models.Transaction
-	err := r.personalOnlyScope(r.DB).
-		Select("transactions.*").
+	err := r.personalOnlyScope(r.DB.Model(&models.Transaction{})).
+		Select(dashboardTxColumns).
 		Where(
-			"(transactions.from_mobile IN ? AND transactions.to_mobile IN ?) OR "+
-				"(transactions.from_mobile IN ? AND transactions.to_mobile IN ?)",
-			uVariants, oVariants,
-			oVariants, uVariants,
+			"((transactions.from_mobile = ? AND transactions.to_mobile = ?) OR (transactions.from_mobile = ? AND transactions.to_mobile = ?))",
+			normUser, normOther,
+			normOther, normUser,
 		).
-		Order("transactions.transaction_date DESC").
+		Order("transactions.transaction_date DESC, transactions.id DESC").
 		Find(&transactions).Error
 
 	return transactions, err
 }
 
+// GetUserTransactions fetches the authenticated user's 1-on-1 non-group transactions
+// with a single deduplicated, parameterized SELECT ordered newest-first by created_at.
 func (r *TransactionRepository) GetUserTransactions(userMobile string) ([]models.Transaction, error) {
-	variants := utils.MobileLookupVariants(userMobile)
-	if len(variants) == 0 {
+	normUser := utils.NormalizeMobile(userMobile)
+	if normUser == "" {
 		return []models.Transaction{}, nil
 	}
 
 	var transactions []models.Transaction
-	err := r.personalOnlyScope(r.DB).
-		Select("transactions.*").
+	err := r.personalOnlyScope(r.DB.Model(&models.Transaction{})).
+		Select(dashboardTxColumns).
 		Where(
-			"transactions.from_mobile IN ? OR transactions.to_mobile IN ?",
-			variants, variants,
+			"(transactions.from_mobile = ? OR transactions.to_mobile = ?)",
+			normUser, normUser,
 		).
-		Order("transactions.transaction_date DESC").
+		Order("transactions.created_at DESC, transactions.id DESC").
 		Find(&transactions).Error
 
 	return transactions, err
+}
+
+// GetDashboardAggregates computes maine_diya, maine_liya, net_balance, and
+// total_transactions in a single SQL aggregate query with self-entry protection.
+func (r *TransactionRepository) GetDashboardAggregates(mobile string) (*DashboardAggregate, error) {
+	normMobile := utils.NormalizeMobile(mobile)
+	if normMobile == "" {
+		return &DashboardAggregate{}, nil
+	}
+
+	var agg DashboardAggregate
+	err := r.DB.Raw(
+		`SELECT
+			COALESCE(SUM(CASE
+				WHEN from_mobile = ? AND to_mobile != ? THEN amount
+				ELSE 0
+			END), 0) AS maine_diya,
+			COALESCE(SUM(CASE
+				WHEN to_mobile = ? AND from_mobile != ? THEN amount
+				ELSE 0
+			END), 0) AS maine_liya,
+			COALESCE(SUM(CASE
+				WHEN from_mobile = ? AND to_mobile != ? THEN amount
+				WHEN to_mobile = ? AND from_mobile != ? THEN -amount
+				ELSE 0
+			END), 0) AS net_balance,
+			COUNT(CASE
+				WHEN (from_mobile = ? AND to_mobile != ?)
+				  OR (to_mobile = ? AND from_mobile != ?) THEN 1
+				ELSE NULL
+			END) AS total_transactions
+		FROM transactions
+		WHERE deleted_at IS NULL
+		  AND group_id IS NULL
+		  AND (expense_type IS NULL OR expense_type = '' OR expense_type != ?)
+		  AND is_deleted = ?
+		  AND is_archived = ?
+		  AND (from_mobile = ? OR to_mobile = ?)`,
+		normMobile, normMobile,
+		normMobile, normMobile,
+		normMobile, normMobile,
+		normMobile, normMobile,
+		normMobile, normMobile,
+		normMobile, normMobile,
+		models.ExpenseGroup,
+		false,
+		false,
+		normMobile, normMobile,
+	).Scan(&agg).Error
+	if err != nil {
+		return nil, err
+	}
+
+	return &agg, nil
 }
 
 func (r *TransactionRepository) GetByID(id uint) (*models.Transaction, error) {
@@ -127,10 +257,8 @@ func (r *TransactionRepository) HideFriend(userMobile, friendMobile string) erro
 	if normUser == "" || normFriend == "" {
 		return nil
 	}
-	if !r.DB.Migrator().HasTable(&models.RemovedFriend{}) {
-		if err := r.DB.AutoMigrate(&models.RemovedFriend{}); err != nil {
-			return err
-		}
+	if err := r.ensureRemovedFriendsTable(); err != nil {
+		return err
 	}
 
 	now := time.Now()
@@ -157,7 +285,7 @@ func (r *TransactionRepository) UnhideFriendPair(mobileA, mobileB string) error 
 	if normA == "" || normB == "" {
 		return nil
 	}
-	if !r.DB.Migrator().HasTable(&models.RemovedFriend{}) {
+	if !r.hasRemovedFriendsTable() {
 		return nil
 	}
 	return r.DB.Where(
@@ -167,20 +295,37 @@ func (r *TransactionRepository) UnhideFriendPair(mobileA, mobileB string) error 
 	).Delete(&models.RemovedFriend{}).Error
 }
 
+// RestoreFriend deletes only userMobile's one-directional hidden-friend marker
+// for friendMobile, leaving any transactions and the peer's own hidden settings untouched.
+func (r *TransactionRepository) RestoreFriend(userMobile, friendMobile string) error {
+	normUser := utils.NormalizeMobile(userMobile)
+	normFriend := utils.NormalizeMobile(friendMobile)
+	if normUser == "" || normFriend == "" {
+		return nil
+	}
+	if !r.hasRemovedFriendsTable() {
+		return nil
+	}
+	return r.DB.Where(
+		"user_mobile = ? AND friend_mobile = ?",
+		normUser, normFriend,
+	).Delete(&models.RemovedFriend{}).Error
+}
+
 // GetHiddenFriendsMap returns normalized friendMobile -> removedAt solely for
 // userMobile so removals stay scoped to the user who removed the contact.
 func (r *TransactionRepository) GetHiddenFriendsMap(userMobile string) (map[string]time.Time, error) {
 	hidden := make(map[string]time.Time)
-	if !r.DB.Migrator().HasTable(&models.RemovedFriend{}) {
+	if !r.hasRemovedFriendsTable() {
 		return hidden, nil
 	}
-	variants := utils.MobileLookupVariants(userMobile)
-	if len(variants) == 0 {
+	normUser := utils.NormalizeMobile(userMobile)
+	if normUser == "" {
 		return hidden, nil
 	}
 
 	var rows []models.RemovedFriend
-	if err := r.DB.Where("user_mobile IN ?", variants).Find(&rows).Error; err != nil {
+	if err := r.DB.Where("user_mobile = ?", normUser).Find(&rows).Error; err != nil {
 		return hidden, err
 	}
 	for _, row := range rows {
@@ -209,16 +354,8 @@ func (r *TransactionRepository) GetDashboardData(mobile string) (
 		return
 	}
 
-	var transactions []models.Transaction
+	transactions, err := r.GetUserTransactions(mobile)
 	u10 := extractTenDigits(mobile)
-
-	err = r.personalOnlyScope(r.DB).
-		Select("transactions.*").
-		Where(
-			"transactions.from_mobile IN ? OR transactions.to_mobile IN ?",
-			variants, variants,
-		).
-		Find(&transactions).Error
 
 	if err != nil {
 		return
@@ -234,9 +371,13 @@ func (r *TransactionRepository) GetDashboardData(mobile string) (
 		if transaction.GroupID != nil || transaction.ExpenseType == models.ExpenseGroup {
 			continue
 		}
-		count++
 		from10 := extractTenDigits(transaction.FromMobile)
 		to10 := extractTenDigits(transaction.ToMobile)
+		if (transaction.FromMobile == mobile || from10 == u10) &&
+			(transaction.ToMobile == mobile || to10 == u10) {
+			continue
+		}
+		count++
 
 		var otherContact string
 		if transaction.FromMobile == mobile || from10 == u10 {

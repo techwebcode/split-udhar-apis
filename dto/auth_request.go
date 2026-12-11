@@ -1,9 +1,12 @@
 package dto
 
 type SignupRequest struct {
-	FullName string `json:"full_name" binding:"required"`
-	Email    string `json:"email" binding:"required,email"`
-	Mobile   string `json:"mobile" binding:"required,len=10,numeric"`
+	FullName          string `json:"full_name" binding:"required"`
+	Email             string `json:"email" binding:"required,email"`
+	Mobile            string `json:"mobile" binding:"required"`
+	CountryCode       string `json:"country_code"`
+	Region            string `json:"region"`
+	PreferredCurrency string `json:"preferred_currency"`
 }
 
 type CheckEmailRequest struct {
@@ -11,7 +14,9 @@ type CheckEmailRequest struct {
 }
 
 type CheckMobileRequest struct {
-	Mobile string `json:"mobile" binding:"required"`
+	Mobile      string `json:"mobile" binding:"required"`
+	CountryCode string `json:"country_code"`
+	Region      string `json:"region"`
 }
 
 type GoogleAuthRequest struct {
@@ -19,11 +24,14 @@ type GoogleAuthRequest struct {
 }
 
 type CompleteGoogleSignupRequest struct {
-	GoogleID string `json:"google_id" binding:"required"`
-	Email    string `json:"email" binding:"required,email"`
-	FullName string `json:"full_name" binding:"required"`
-	Mobile   string `json:"mobile" binding:"required,len=10,numeric"`
-	MPIN     string `json:"mpin" binding:"omitempty,len=4,numeric"`
+	GoogleID          string `json:"google_id" binding:"required"`
+	Email             string `json:"email" binding:"required,email"`
+	FullName          string `json:"full_name" binding:"required"`
+	Mobile            string `json:"mobile" binding:"required"`
+	CountryCode       string `json:"country_code"`
+	Region            string `json:"region"`
+	MPIN              string `json:"mpin" binding:"omitempty,len=4,numeric"`
+	PreferredCurrency string `json:"preferred_currency"`
 }
 
 type SignupVerifyRequest struct {

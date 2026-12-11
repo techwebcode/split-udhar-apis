@@ -34,8 +34,8 @@ type Transaction struct {
 
 	ReferenceID string `gorm:"size:50;uniqueIndex" json:"reference_id"`
 
-	FromMobile string `gorm:"size:15;index;index:idx_tx_from_group,priority:1;not null" json:"from_mobile"`
-	ToMobile   string `gorm:"size:15;index;index:idx_tx_to_group,priority:1;not null" json:"to_mobile"`
+	FromMobile string `gorm:"size:20;index;index:idx_tx_from_group,priority:1;not null" json:"from_mobile"`
+	ToMobile   string `gorm:"size:20;index;index:idx_tx_to_group,priority:1;not null" json:"to_mobile"`
 
 	Type TransactionType `gorm:"type:varchar(10);not null" json:"type"`
 

@@ -106,3 +106,108 @@ func TestUserService_PreferredCurrency(t *testing.T) {
 		t.Errorf("expected currency to remain USD after updating name, got %s", updated.PreferredCurrency)
 	}
 }
+
+func TestAuthService_AutoDetectPreferredCurrencyOnSignup(t *testing.T) {
+	dsn := fmt.Sprintf("file:memdb_auth_curr_%d?mode=memory", time.Now().UnixNano())
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("failed to open sqlite db: %v", err)
+	}
+	if err := db.AutoMigrate(
+		&models.User{},
+		&models.PendingUser{},
+		&models.OTPVerification{},
+		&models.Group{},
+		&models.GroupMember{},
+	); err != nil {
+		t.Fatalf("failed to migrate schema: %v", err)
+	}
+
+	authSvc := NewAuthService(db)
+
+	// 1. Google signup persists normalized region currency
+	_, _, uUS, err := authSvc.CompleteGoogleSignup(dto.CompleteGoogleSignupRequest{
+		GoogleID:          "gid_us_1",
+		Email:             "us_user@example.com",
+		FullName:          "US User",
+		Mobile:            "9876500001",
+		PreferredCurrency: "usd",
+	})
+	if err != nil {
+		t.Fatalf("CompleteGoogleSignup US failed: %v", err)
+	}
+	if uUS.PreferredCurrency != "USD" {
+		t.Fatalf("expected USD on signup, got %s", uUS.PreferredCurrency)
+	}
+
+	// 2. Completing an existing incomplete Google stub (mobile == "") applies detected currency
+	stub := models.User{
+		FullName:     "UK Stub",
+		Email:        "uk_user@example.com",
+		GoogleID:     "gid_uk_2",
+		AuthProvider: "google",
+	}
+	if err := db.Create(&stub).Error; err != nil {
+		t.Fatalf("failed to create stub: %v", err)
+	}
+	_, _, uUK, err := authSvc.CompleteGoogleSignup(dto.CompleteGoogleSignupRequest{
+		GoogleID:          "gid_uk_2",
+		Email:             "uk_user@example.com",
+		FullName:          "UK User",
+		Mobile:            "9876500002",
+		PreferredCurrency: "gbp",
+	})
+	if err != nil {
+		t.Fatalf("CompleteGoogleSignup UK stub failed: %v", err)
+	}
+	if uUK.PreferredCurrency != "GBP" {
+		t.Fatalf("expected GBP on stub completion, got %s", uUK.PreferredCurrency)
+	}
+
+	// 3. Invalid currency falls back safely to INR without rejecting signup
+	_, _, uFallback, err := authSvc.CompleteGoogleSignup(dto.CompleteGoogleSignupRequest{
+		GoogleID:          "gid_bad_3",
+		Email:             "bad_curr@example.com",
+		FullName:          "Fallback User",
+		Mobile:            "9876500003",
+		PreferredCurrency: "XYZ",
+	})
+	if err != nil {
+		t.Fatalf("CompleteGoogleSignup fallback failed: %v", err)
+	}
+	if uFallback.PreferredCurrency != models.CurrencyINR {
+		t.Fatalf("expected INR fallback for XYZ, got %s", uFallback.PreferredCurrency)
+	}
+
+	// 4. Email OTP signup preserves PreferredCurrency from PendingUser to verified User
+	pending := models.PendingUser{
+		FullName:          "Euro Email User",
+		Email:             "eur_user@example.com",
+		Mobile:            "9876500004",
+		PreferredCurrency: "EUR",
+	}
+	if err := db.Create(&pending).Error; err != nil {
+		t.Fatalf("failed to create pending user: %v", err)
+	}
+	otpRec := models.OTPVerification{
+		Email:     "eur_user@example.com",
+		OTP:       "123456",
+		Purpose:   "signup",
+		ExpiresAt: time.Now().Add(10 * time.Minute),
+	}
+	if err := db.Create(&otpRec).Error; err != nil {
+		t.Fatalf("failed to create otp: %v", err)
+	}
+	_, _, verifiedUser, err := authSvc.VerifySignup(dto.SignupVerifyRequest{
+		Email: "eur_user@example.com",
+		OTP:   "123456",
+	})
+	if err != nil {
+		t.Fatalf("VerifySignup failed: %v", err)
+	}
+	if verifiedUser.PreferredCurrency != "EUR" {
+		t.Fatalf("expected EUR carried over from PendingUser, got %s", verifiedUser.PreferredCurrency)
+	}
+}

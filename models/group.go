@@ -10,7 +10,7 @@ type Group struct {
 	gorm.Model
 	Name        string         `gorm:"size:100;not null" json:"name"`
 	Description string         `gorm:"type:text" json:"description"`
-	CreatedBy   string         `gorm:"size:15;not null;index" json:"created_by"`
+	CreatedBy   string         `gorm:"size:20;not null;index" json:"created_by"`
 	GroupImageKey string         `gorm:"size:255" json:"group_image_key,omitempty"`
 	GroupImageURL string         `gorm:"-" json:"group_image_url,omitempty"`
 	Members     []GroupMember  `gorm:"foreignKey:GroupID;constraint:OnDelete:CASCADE" json:"members"`
@@ -24,7 +24,7 @@ type GroupMember struct {
 	gorm.Model
 	GroupID         uint    `gorm:"not null;index" json:"group_id"`
 	UserID          *uint   `gorm:"index" json:"user_id"`
-	UserMobile      string  `gorm:"size:15;not null;index" json:"user_mobile"`
+	UserMobile      string  `gorm:"size:20;not null;index" json:"user_mobile"`
 	UserName        string  `gorm:"size:100" json:"user_name"`
 	Balance         float64 `gorm:"type:decimal(12,2);default:0" json:"balance"`
 	ProfileImageKey string  `gorm:"-" json:"profile_image_key,omitempty"`
@@ -46,16 +46,16 @@ type GroupExpense struct {
 	GroupID     uint    `gorm:"not null;index" json:"group_id"`
 	Description string  `gorm:"size:255;not null" json:"description"`
 	Amount      float64 `gorm:"type:decimal(12,2);not null" json:"amount"`
-	PayerMobile string  `gorm:"size:15;not null" json:"payer_mobile"`
+	PayerMobile string  `gorm:"size:20;not null" json:"payer_mobile"`
 	PayerName   string  `gorm:"size:100" json:"payer_name"`
-	CreatedBy   string  `gorm:"size:15" json:"created_by"`
+	CreatedBy   string  `gorm:"size:20" json:"created_by"`
 
 	Kind GroupExpenseKind `gorm:"type:varchar(20);not null;default:'expense';index" json:"kind"`
 
 	// ReceiverMobile is only set on settlements: the member being paid. Without
 	// it a settlement can't be replayed, since the description records display
 	// names rather than numbers.
-	ReceiverMobile string `gorm:"size:15" json:"receiver_mobile,omitempty"`
+	ReceiverMobile string `gorm:"size:20" json:"receiver_mobile,omitempty"`
 	// SplitWith records the exact member mobiles the expense was divided across,
 	// comma separated. It must be replayed when reverting balances, otherwise a
 	// subset split gets reverted across the whole group. Empty on rows created
@@ -68,7 +68,7 @@ type GroupExpense struct {
 	EditedAt       *time.Time `json:"edited_at"`
 	IsDeleted      bool       `gorm:"default:false" json:"is_deleted"`
 	DeletedAtTime  *time.Time `json:"deleted_at_time"`
-	DeletedBy      string     `gorm:"size:15" json:"deleted_by"`
+	DeletedBy      string     `gorm:"size:20" json:"deleted_by"`
 }
 
 type GroupExpenseEditLog struct {
@@ -79,6 +79,6 @@ type GroupExpenseEditLog struct {
 	NewAmount      float64   `gorm:"type:decimal(12,2)" json:"new_amount"`
 	OldDescription string    `gorm:"size:255" json:"old_description"`
 	NewDescription string    `gorm:"size:255" json:"new_description"`
-	EditedBy       string    `gorm:"size:15" json:"edited_by"`
+	EditedBy       string    `gorm:"size:20" json:"edited_by"`
 	EditedAt       time.Time `json:"edited_at"`
 }

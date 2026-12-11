@@ -27,6 +27,8 @@ func TransactionRoutes(router *gin.RouterGroup, db *gorm.DB) {
 
 		transactions.POST("/friends/remove", controller.RemoveFriend)
 
+		transactions.POST("/friends/restore", controller.RestoreFriend)
+
 		transactions.GET("/logs/:id", controller.GetEditLogs)
 
 		transactions.GET("/:mobile", controller.GetHistory)

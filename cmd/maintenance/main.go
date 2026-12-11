@@ -21,6 +21,7 @@ import (
 func main() {
 	task := flag.String("task", "list", "task to run; -task=list shows the available tasks")
 	apply := flag.Bool("apply", false, "write changes; omit for a dry run")
+	resolveDuplicates := flag.Bool("resolve-duplicates", false, "remove colliding duplicate user rows during migrate-e164")
 	flag.Parse()
 
 	if *task == "list" {
@@ -44,6 +45,8 @@ func main() {
 		err = migrateUserDevices(db, *apply)
 	case "rollback-user-devices":
 		err = migrations.RollbackUserDevicesSchema(db)
+	case "migrate-e164":
+		err = migrateE164Phones(db, *apply, *resolveDuplicates)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown task %q\n\n%s", *task, usage)
 		os.Exit(2)
@@ -71,8 +74,13 @@ const usage = `Available tasks:
   rollback-user-devices Revert user_devices composite indexes and restore
                        fcm_token to VARCHAR(500).
 
+  migrate-e164         Normalize legacy 10-digit / +91 / 0-prefixed phone numbers to
+                       canonical E.164 across users, transactions, groups, invites,
+                       and devices (detects/flags duplicate user accounts first).
+
 Flags:
-  -apply   Write changes. Without it the task only reports.
+  -apply               Write changes. Without it the task only reports.
+  -resolve-duplicates  During migrate-e164, drop duplicate colliding user accounts.
 `
 
 func recomputeBalances(db *gorm.DB, apply bool) error {
@@ -121,4 +129,21 @@ func migrateUserDevices(db *gorm.DB, apply bool) error {
 		log.Printf("  already existing indexes: %v", report.IndexesExisting)
 	}
 	return nil
+}
+
+func migrateE164Phones(db *gorm.DB, apply, resolveDuplicates bool) error {
+	report, err := migrations.MigratePhonesToE164WithOptions(db, migrations.E164MigrationOptions{
+		Apply:             apply,
+		ResolveDuplicates: resolveDuplicates,
+		FailOnConflict:    apply && !resolveDuplicates,
+	})
+	if len(report.Conflicts) > 0 {
+		for _, c := range report.Conflicts {
+			log.Printf("migrate-e164 CONFLICT: table=%s canonical=%s primary_id=%d conflicts=%v raw=%v (%s)",
+				c.Table, c.CanonicalMobile, c.PrimaryID, c.ConflictingIDs, c.RawValues, c.Resolution)
+		}
+	}
+	log.Printf("migrate-e164: dry_run=%v total_rows_affected=%d table_breakdown=%v",
+		report.DryRun, report.TotalUpdated, report.RowsUpdated)
+	return err
 }

@@ -9,6 +9,7 @@ import (
 	"split-udhar-apis/dto"
 	"split-udhar-apis/models"
 	"split-udhar-apis/repositories"
+	"split-udhar-apis/utils"
 
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -292,8 +293,8 @@ func TestRemoveFriend_AsymmetricVisibility_A_vs_B(t *testing.T) {
 	if len(dashA.Summary) != 0 {
 		t.Fatalf("expected Bob hidden from Alice's dashboard summary, got %d items", len(dashA.Summary))
 	}
-	if len(dashA.RemovedFriends) != 1 || dashA.RemovedFriends[0] != bobMobile {
-		t.Fatalf("expected removed_friends=[%s] for Alice, got %+v", bobMobile, dashA.RemovedFriends)
+	if len(dashA.RemovedFriends) != 1 || !utils.SameMobile(dashA.RemovedFriends[0], bobMobile) || dashA.RemovedFriends[0] != "+919876543210" {
+		t.Fatalf("expected removed_friends=[+919876543210] for Alice, got %+v", dashA.RemovedFriends)
 	}
 
 	// Bob's dashboard MUST STILL show Alice!
@@ -330,5 +331,109 @@ func TestRemoveFriend_AsymmetricVisibility_A_vs_B(t *testing.T) {
 	}
 	if len(dashAAfter.Summary) != 1 {
 		t.Fatalf("expected Bob to reappear on Alice's dashboard after new tx, got %d", len(dashAAfter.Summary))
+	}
+}
+
+func TestRestoreFriend_ExplicitRestore_And_PostRemovalBalanceChange(t *testing.T) {
+	db := setupIsolationTestDB(t)
+	txService := NewTransactionService(db)
+	userRepo := repositories.NewUserRepository(db)
+
+	aliceMobile := "9000000011"
+	bobMobile := "9876543211"
+
+	for _, u := range []models.User{
+		{FullName: "Alice", Email: "alice_restore@test.com", Mobile: aliceMobile, IsVerified: true},
+		{FullName: "Bob", Email: "bob_restore@test.com", Mobile: bobMobile, IsVerified: true},
+	} {
+		user := u
+		if err := userRepo.Create(&user); err != nil {
+			t.Fatalf("failed to seed user: %v", err)
+		}
+	}
+
+	// Seed settled 1-to-1 ledger (give 500, receive 500)
+	if err := txService.CreateTransaction(aliceMobile, dto.CreateTransactionRequest{
+		Mobile: bobMobile, ContactName: "Bob", Amount: 500, Type: "give", Note: "Rent",
+	}); err != nil {
+		t.Fatalf("CreateTransaction give failed: %v", err)
+	}
+	if err := txService.CreateTransaction(aliceMobile, dto.CreateTransactionRequest{
+		Mobile: bobMobile, ContactName: "Bob", Amount: 500, Type: "receive", Note: "Settled",
+	}); err != nil {
+		t.Fatalf("CreateTransaction receive failed: %v", err)
+	}
+
+	// Both Alice and Bob independently hide each other
+	if err := txService.RemoveFriend(aliceMobile, bobMobile); err != nil {
+		t.Fatalf("Alice RemoveFriend failed: %v", err)
+	}
+	if err := txService.RemoveFriend(bobMobile, aliceMobile); err != nil {
+		t.Fatalf("Bob RemoveFriend failed: %v", err)
+	}
+
+	// Verify GetRemovedFriends returns rich item metadata for Alice
+	removedA, err := txService.GetRemovedFriends(aliceMobile)
+	if err != nil {
+		t.Fatalf("GetRemovedFriends failed: %v", err)
+	}
+	if len(removedA) != 1 || !utils.SameMobile(removedA[0].Mobile, bobMobile) || removedA[0].Mobile != "+919876543211" || !removedA[0].IsSettled || removedA[0].TotalTransactions != 2 {
+		t.Fatalf("unexpected GetRemovedFriends payload: %+v", removedA)
+	}
+
+	// Explicit Restore by Alice: Bob returns to Alice's active dashboard, history preserved,
+	// while Bob's independent removal of Alice stays untouched.
+	if err := txService.RestoreFriend(aliceMobile, bobMobile); err != nil {
+		t.Fatalf("RestoreFriend failed: %v", err)
+	}
+	removedAAfter, _ := txService.GetRemovedFriends(aliceMobile)
+	if len(removedAAfter) != 0 {
+		t.Fatalf("expected Alice's removed friends empty after restore, got %+v", removedAAfter)
+	}
+	dashA, _ := txService.GetDashboard(aliceMobile)
+	if len(dashA.Summary) != 1 {
+		t.Fatalf("expected Bob restored on Alice's dashboard, got %d items", len(dashA.Summary))
+	}
+	removedB, _ := txService.GetRemovedFriends(bobMobile)
+	if len(removedB) != 1 || !utils.SameMobile(removedB[0].Mobile, aliceMobile) || removedB[0].Mobile != "+919000000011" {
+		t.Fatalf("expected Bob's independent removal of Alice untouched, got %+v", removedB)
+	}
+
+	// History preserved
+	histA, _ := txService.GetTransactionHistory(aliceMobile, bobMobile)
+	histTxns := histA.Transactions.([]models.Transaction)
+	if len(histTxns) != 2 {
+		t.Fatalf("expected 2 preserved transactions after restore, got %d", len(histTxns))
+	}
+
+	// Edge Case: Re-remove Bob while settled, then edit one transaction so balance becomes non-zero
+	if err := txService.RemoveFriend(aliceMobile, bobMobile); err != nil {
+		t.Fatalf("second RemoveFriend failed: %v", err)
+	}
+	targetTxID := histTxns[0].ID
+	if err := txService.UpdateTransaction(targetTxID, aliceMobile, dto.UpdateTransactionRequest{
+		TransactionID: targetTxID,
+		Amount:        800,
+		Note:          "Adjusted rent",
+	}); err != nil {
+		t.Fatalf("UpdateTransaction failed: %v", err)
+	}
+
+	// Dashboard must NOT hide Bob when net balance became non-zero!
+	dashAAfterEdit, err := txService.GetDashboard(aliceMobile)
+	if err != nil {
+		t.Fatalf("GetDashboard after edit failed: %v", err)
+	}
+	if len(dashAAfterEdit.Summary) != 1 || math.Abs(dashAAfterEdit.Summary[0].Balance) < 0.001 {
+		t.Fatalf("expected Bob with non-zero balance visible on Alice's dashboard after edit, got %+v", dashAAfterEdit.Summary)
+	}
+
+	// Archived list must surface non-settled balance status & post-removal activity cleanly
+	removedAfterEdit, err := txService.GetRemovedFriends(aliceMobile)
+	if err != nil {
+		t.Fatalf("GetRemovedFriends after edit failed: %v", err)
+	}
+	if len(removedAfterEdit) != 1 || removedAfterEdit[0].IsSettled || !removedAfterEdit[0].HasActivityAfterRemoval || math.Abs(removedAfterEdit[0].Balance) < 0.001 {
+		t.Fatalf("expected GetRemovedFriends to report unsettled post-removal activity, got %+v", removedAfterEdit)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"log"
 	"math"
 	"math/rand"
+	"sort"
 	"time"
 
 	"split-udhar-apis/dto"
@@ -33,19 +34,35 @@ func NewTransactionService(db *gorm.DB) *TransactionService {
 }
 
 func (s *TransactionService) IsUserRegistered(mobile string) bool {
-	u, err := s.userRepo.GetByMobile(mobile)
+	norm := utils.NormalizeMobile(mobile)
+	if norm == "" {
+		return false
+	}
+	u, err := s.userRepo.GetByMobile(norm)
 	return err == nil && u != nil
 }
 
 func (s *TransactionService) CreateTransaction(userMobile string, req dto.CreateTransactionRequest) error {
+	normUser, err := utils.NormalizeToE164(userMobile)
+	if err != nil {
+		normUser = utils.NormalizeMobile(userMobile)
+	}
+	if normUser == "" {
+		return errors.New("authenticated user mobile is invalid")
+	}
+
+	normContact, err := utils.NormalizeToE164(req.Mobile, firstRegionHint(req.Region, req.CountryCode))
+	if err != nil {
+		return err
+	}
 
 	// Prevent self transaction
-	if userMobile == req.Mobile {
+	if utils.SameMobile(normUser, normContact) {
 		return errors.New("you cannot create a transaction with yourself")
 	}
 
 	// Verify logged-in user exists
-	currentUser, err := s.userRepo.GetByMobile(userMobile)
+	currentUser, err := s.userRepo.GetByMobile(normUser)
 	if err != nil {
 		return err
 	}
@@ -68,12 +85,12 @@ func (s *TransactionService) CreateTransaction(userMobile string, req dto.Create
 	switch req.Type {
 
 	case string(models.TransactionGive):
-		transaction.FromMobile = userMobile
-		transaction.ToMobile = req.Mobile
+		transaction.FromMobile = normUser
+		transaction.ToMobile = normContact
 
 	case string(models.TransactionReceive):
-		transaction.FromMobile = req.Mobile
-		transaction.ToMobile = userMobile
+		transaction.FromMobile = normContact
+		transaction.ToMobile = normUser
 
 	default:
 		return errors.New("invalid transaction type")
@@ -84,27 +101,31 @@ func (s *TransactionService) CreateTransaction(userMobile string, req dto.Create
 	}
 
 	// Re-surface contact if either participant had previously hidden the other.
-	_ = s.transactionRepo.UnhideFriendPair(userMobile, req.Mobile)
+	_ = s.transactionRepo.UnhideFriendPair(normUser, normContact)
 
 	// Dispatch FCM notification to target recipient asynchronously
 	go func() {
-		senderName := userMobile
-		if currentUser != nil && currentUser.FullName != "" {
-			senderName = currentUser.FullName
+		senderName := normUser
+		currencyCode := ""
+		if currentUser != nil {
+			if currentUser.FullName != "" {
+				senderName = currentUser.FullName
+			}
+			currencyCode = currentUser.PreferredCurrency
 		}
 
 		title := "New Transaction"
-		body := fmt.Sprintf("%s added ₹%.0f.", senderName, req.Amount)
+		body := fmt.Sprintf("%s added %s.", senderName, utils.FormatCurrencyAmount(currencyCode, req.Amount))
 
 		data := map[string]string{
 			"type":           "transaction",
 			"transaction_id": fmt.Sprintf("%d", transaction.ID),
-			"mobile":         userMobile,
+			"mobile":         normUser,
 			"amount":         fmt.Sprintf("%.2f", req.Amount),
 		}
 
 		idempotencyKey := fmt.Sprintf("tx_%d_create", transaction.ID)
-		_, _ = s.dispatcher.EnqueueNotification(idempotencyKey, "user", []string{req.Mobile}, title, body, data)
+		_, _ = s.dispatcher.EnqueueNotification(idempotencyKey, "user", []string{normContact}, title, body, data)
 	}()
 
 	return nil
@@ -132,13 +153,18 @@ func (s *TransactionService) UpdateTransaction(
 		userEmail = currentUser.Email
 	}
 
+	normUser := utils.NormalizeMobile(userMobile)
+	if normUser == "" {
+		normUser = userMobile
+	}
+
 	isOwner := false
 	if transaction.CreatedBy != "" {
-		isOwner = (transaction.CreatedBy == userMobile || (userEmail != "" && transaction.CreatedBy == userEmail))
+		isOwner = (utils.SameMobile(transaction.CreatedBy, userMobile) || (userEmail != "" && transaction.CreatedBy == userEmail))
 	} else {
 		// Fallback for legacy transactions where CreatedBy was empty
-		isOwner = (transaction.Type == models.TransactionGive && transaction.FromMobile == userMobile) ||
-			(transaction.Type == models.TransactionReceive && transaction.ToMobile == userMobile)
+		isOwner = (transaction.Type == models.TransactionGive && utils.SameMobile(transaction.FromMobile, userMobile)) ||
+			(transaction.Type == models.TransactionReceive && utils.SameMobile(transaction.ToMobile, userMobile))
 	}
 
 	if !isOwner {
@@ -154,13 +180,13 @@ func (s *TransactionService) UpdateTransaction(
 
 	if typeChanged {
 		transaction.Type = models.TransactionType(newType)
-		if newType == string(models.TransactionReceive) && transaction.FromMobile == userMobile {
+		if newType == string(models.TransactionReceive) && utils.SameMobile(transaction.FromMobile, normUser) {
 			contactMobile := transaction.ToMobile
 			transaction.FromMobile = contactMobile
-			transaction.ToMobile = userMobile
-		} else if newType == string(models.TransactionGive) && transaction.ToMobile == userMobile {
+			transaction.ToMobile = normUser
+		} else if newType == string(models.TransactionGive) && utils.SameMobile(transaction.ToMobile, normUser) {
 			contactMobile := transaction.FromMobile
-			transaction.FromMobile = userMobile
+			transaction.FromMobile = normUser
 			transaction.ToMobile = contactMobile
 		}
 	}
@@ -171,7 +197,7 @@ func (s *TransactionService) UpdateTransaction(
 		transaction.PreviousAmount = oldAmount
 		transaction.PreviousNote = oldNote
 		transaction.EditedAt = &now
-		transaction.UpdatedBy = userMobile
+		transaction.UpdatedBy = normUser
 
 		logNote := req.Note
 		if typeChanged {
@@ -243,15 +269,20 @@ func (s *TransactionService) DeleteTransaction(
 
 	isOwner := false
 	if transaction.CreatedBy != "" {
-		isOwner = (transaction.CreatedBy == userMobile || (userEmail != "" && transaction.CreatedBy == userEmail))
+		isOwner = (utils.SameMobile(transaction.CreatedBy, userMobile) || (userEmail != "" && transaction.CreatedBy == userEmail))
 	} else {
 		// Fallback for legacy transactions where CreatedBy was empty
-		isOwner = (transaction.Type == models.TransactionGive && transaction.FromMobile == userMobile) ||
-			(transaction.Type == models.TransactionReceive && transaction.ToMobile == userMobile)
+		isOwner = (transaction.Type == models.TransactionGive && utils.SameMobile(transaction.FromMobile, userMobile)) ||
+			(transaction.Type == models.TransactionReceive && utils.SameMobile(transaction.ToMobile, userMobile))
 	}
 
 	if !isOwner {
 		return errors.New("only the transaction creator can delete this transaction")
+	}
+
+	normUser := utils.NormalizeMobile(userMobile)
+	if normUser == "" {
+		normUser = userMobile
 	}
 
 	now := time.Now()
@@ -262,7 +293,7 @@ func (s *TransactionService) DeleteTransaction(
 		NewAmount:     0,
 		OldNote:       transaction.Note,
 		NewNote:       "[DELETED] Transaction deleted",
-		EditedBy:      userMobile,
+		EditedBy:      normUser,
 		EditedAt:      now,
 	}
 	if err := s.transactionRepo.CreateEditLog(&editLog); err != nil {
@@ -282,9 +313,25 @@ type DashboardResponse struct {
 	TotalGiven        float64                          `json:"total_given"`
 	TotalReceived     float64                          `json:"total_received"`
 	Balance           float64                          `json:"balance"`
+	MaineDiya         float64                          `json:"maine_diya"`
+	MaineLiya         float64                          `json:"maine_liya"`
+	NetBalance        float64                          `json:"net_balance"`
 	TotalTransactions int64                            `json:"total_transactions"`
 	Summary           []dto.TransactionSummaryResponse `json:"summary"`
 	RemovedFriends    []string                         `json:"removed_friends"`
+}
+
+type RemovedFriendItem struct {
+	Mobile                  string    `json:"mobile"`
+	ContactName             string    `json:"contact_name"`
+	RegisteredName          string    `json:"registered_name,omitempty"`
+	IsRegistered            bool      `json:"is_registered"`
+	Balance                 float64   `json:"balance"`
+	TotalTransactions       int64     `json:"total_transactions"`
+	LastTransactionDate     time.Time `json:"last_transaction_date"`
+	RemovedAt               time.Time `json:"removed_at"`
+	IsSettled               bool      `json:"is_settled"`
+	HasActivityAfterRemoval bool      `json:"has_activity_after_removal"`
 }
 
 func hasActivityAfterRemoval(item dto.TransactionSummaryResponse, removedAt time.Time) bool {
@@ -292,6 +339,9 @@ func hasActivityAfterRemoval(item dto.TransactionSummaryResponse, removedAt time
 		return true
 	}
 	for _, t := range item.Transactions {
+		if t.EditedAt != nil && t.EditedAt.After(removedAt) {
+			return true
+		}
 		if t.IsDeleted || t.IsArchived {
 			continue
 		}
@@ -308,6 +358,10 @@ func (s *TransactionService) GetDashboard(
 	transactions, err := s.transactionRepo.GetUserTransactions(mobile)
 	if err != nil {
 		return nil, err
+	}
+	agg, err := s.transactionRepo.GetDashboardAggregates(mobile)
+	if err != nil {
+		agg = &repositories.DashboardAggregate{}
 	}
 
 	summary := s.buildTransactionSummary(mobile, transactions)
@@ -344,6 +398,9 @@ func (s *TransactionService) GetDashboard(
 		// Positive means the user is owed money overall, matching the sign
 		// convention of GetTransactionHistory and of summary[].balance.
 		Balance:           received - given,
+		MaineDiya:         agg.MaineDiya,
+		MaineLiya:         agg.MaineLiya,
+		NetBalance:        agg.NetBalance,
 		TotalTransactions: count,
 		Summary:           filteredSummary,
 		RemovedFriends:    removedList,
@@ -511,8 +568,12 @@ func (s *TransactionService) GetTransactionHistory(
 		personalTxns = append(personalTxns, transaction)
 	}
 
+	normContact := utils.NormalizeMobile(contactMobile)
+	if normContact == "" {
+		normContact = contactMobile
+	}
 	response := &dto.TransactionHistoryResponse{
-		Mobile:       contactMobile,
+		Mobile:       normContact,
 		Transactions: personalTxns,
 	}
 
@@ -552,9 +613,9 @@ func (s *TransactionService) ArchiveTransaction(id uint, userMobile string) erro
 	}
 
 	isAuthorized := false
-	if transaction.CreatedBy != "" && (transaction.CreatedBy == userMobile || (userEmail != "" && transaction.CreatedBy == userEmail)) {
+	if transaction.CreatedBy != "" && (utils.SameMobile(transaction.CreatedBy, userMobile) || (userEmail != "" && transaction.CreatedBy == userEmail)) {
 		isAuthorized = true
-	} else if transaction.FromMobile == userMobile || transaction.ToMobile == userMobile {
+	} else if utils.SameMobile(transaction.FromMobile, userMobile) || utils.SameMobile(transaction.ToMobile, userMobile) {
 		isAuthorized = true
 	}
 
@@ -584,9 +645,9 @@ func (s *TransactionService) UnarchiveTransaction(id uint, userMobile string) er
 	}
 
 	isAuthorized := false
-	if transaction.CreatedBy != "" && (transaction.CreatedBy == userMobile || (userEmail != "" && transaction.CreatedBy == userEmail)) {
+	if transaction.CreatedBy != "" && (utils.SameMobile(transaction.CreatedBy, userMobile) || (userEmail != "" && transaction.CreatedBy == userEmail)) {
 		isAuthorized = true
-	} else if transaction.FromMobile == userMobile || transaction.ToMobile == userMobile {
+	} else if utils.SameMobile(transaction.FromMobile, userMobile) || utils.SameMobile(transaction.ToMobile, userMobile) {
 		isAuthorized = true
 	}
 
@@ -601,16 +662,19 @@ func (s *TransactionService) UnarchiveTransaction(id uint, userMobile string) er
 // after their 1-to-1 balance is settled. Transaction history and the peer's
 // own dashboard visibility remain completely untouched.
 func (s *TransactionService) RemoveFriend(userMobile, friendMobile string) error {
-	normUser := utils.NormalizeMobile(userMobile)
-	normFriend := utils.NormalizeMobile(friendMobile)
-	if normUser == "" || normFriend == "" {
+	normUser, err := utils.NormalizeToE164(userMobile)
+	if err != nil {
+		normUser = utils.NormalizeMobile(userMobile)
+	}
+	normFriend, fErr := utils.NormalizeToE164(friendMobile)
+	if fErr != nil || normUser == "" || normFriend == "" {
 		return errors.New("valid friend mobile number is required")
 	}
-	if normUser == normFriend {
+	if utils.SameMobile(normUser, normFriend) {
 		return errors.New("you cannot remove yourself")
 	}
 
-	history, err := s.GetTransactionHistory(userMobile, friendMobile)
+	history, err := s.GetTransactionHistory(normUser, normFriend)
 	if err != nil {
 		return err
 	}
@@ -621,14 +685,96 @@ func (s *TransactionService) RemoveFriend(userMobile, friendMobile string) error
 	return s.transactionRepo.HideFriend(normUser, normFriend)
 }
 
-func (s *TransactionService) GetRemovedFriends(userMobile string) ([]string, error) {
+// RestoreFriend clears userMobile's own RemovedFriend marker for friendMobile
+// while preserving all transaction history and leaving peer visibility untouched.
+func (s *TransactionService) RestoreFriend(userMobile, friendMobile string) error {
+	normUser, err := utils.NormalizeToE164(userMobile)
+	if err != nil {
+		normUser = utils.NormalizeMobile(userMobile)
+	}
+	normFriend, fErr := utils.NormalizeToE164(friendMobile)
+	if fErr != nil || normUser == "" || normFriend == "" {
+		return errors.New("valid friend mobile number is required")
+	}
+	if utils.SameMobile(normUser, normFriend) {
+		return errors.New("you cannot restore yourself")
+	}
+
+	return s.transactionRepo.RestoreFriend(normUser, normFriend)
+}
+
+func (s *TransactionService) GetRemovedFriends(userMobile string) ([]RemovedFriendItem, error) {
 	hiddenMap, err := s.transactionRepo.GetHiddenFriendsMap(userMobile)
 	if err != nil {
 		return nil, err
 	}
-	res := make([]string, 0, len(hiddenMap))
-	for mob := range hiddenMap {
-		res = append(res, mob)
+	if len(hiddenMap) == 0 {
+		return []RemovedFriendItem{}, nil
 	}
+
+	transactions, err := s.transactionRepo.GetUserTransactions(userMobile)
+	if err != nil {
+		return nil, err
+	}
+
+	summary := s.buildTransactionSummary(userMobile, transactions)
+	summaryByMobile := make(map[string]dto.TransactionSummaryResponse, len(summary))
+	for _, item := range summary {
+		key := utils.NormalizeMobile(item.Mobile)
+		if key == "" {
+			key = item.Mobile
+		}
+		if key != "" {
+			summaryByMobile[key] = item
+		}
+	}
+
+	res := make([]RemovedFriendItem, 0, len(hiddenMap))
+	for mob, removedAt := range hiddenMap {
+		if item, ok := summaryByMobile[mob]; ok {
+			res = append(res, RemovedFriendItem{
+				Mobile:                  mob,
+				ContactName:             item.ContactName,
+				RegisteredName:          item.RegisteredName,
+				IsRegistered:            item.IsRegistered,
+				Balance:                 item.Balance,
+				TotalTransactions:       item.TotalTransactions,
+				LastTransactionDate:     item.LastTransactionDate,
+				RemovedAt:               removedAt,
+				IsSettled:               math.Abs(item.Balance) < 0.001,
+				HasActivityAfterRemoval: hasActivityAfterRemoval(item, removedAt),
+			})
+			continue
+		}
+
+		displayName := mob
+		isRegistered := false
+		regName := ""
+		if u, uErr := s.userRepo.GetByMobile(mob); uErr == nil && u != nil && u.FullName != "" {
+			displayName = u.FullName
+			regName = u.FullName
+			isRegistered = true
+		}
+
+		res = append(res, RemovedFriendItem{
+			Mobile:              mob,
+			ContactName:         displayName,
+			RegisteredName:      regName,
+			IsRegistered:        isRegistered,
+			Balance:             0,
+			TotalTransactions:   0,
+			LastTransactionDate: time.Time{},
+			RemovedAt:           removedAt,
+			IsSettled:           true,
+		})
+	}
+
+	sort.Slice(res, func(i, j int) bool {
+		if !res[i].RemovedAt.Equal(res[j].RemovedAt) {
+			return res[i].RemovedAt.After(res[j].RemovedAt)
+		}
+		return res[i].Mobile < res[j].Mobile
+	})
+
 	return res, nil
 }

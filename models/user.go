@@ -10,7 +10,7 @@ type User struct {
 	BaseModel
 	FullName        string     `gorm:"size:100;not null" json:"full_name"`
 	Email           string     `gorm:"size:255;uniqueIndex;not null" json:"email"`
-	Mobile          string     `gorm:"size:15;uniqueIndex;not null" json:"mobile"`
+	Mobile          string     `gorm:"size:20;uniqueIndex;not null" json:"mobile"`
 	IsVerified      bool       `gorm:"default:false" json:"is_verified"`
 	MPIN            string     `gorm:"size:255" json:"-"` // bcrypt hash; wide enough for the 60-char digest
 	GoogleID        string     `gorm:"size:255;index" json:"google_id,omitempty"`

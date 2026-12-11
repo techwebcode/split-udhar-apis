@@ -14,9 +14,13 @@ func GroupRoutes(router *gin.RouterGroup, db *gorm.DB) {
 	groups := router.Group("/groups")
 	groups.Use(middleware.AuthMiddleware())
 	{
+		groups.GET("/invites", controller.GetPendingInvites)
+		groups.POST("/invites/:invite_id/accept", controller.AcceptInvite)
+		groups.POST("/invites/:invite_id/decline", controller.DeclineInvite)
 		groups.POST("", controller.Create)
 		groups.GET("", controller.GetUserGroups)
 		groups.GET("/:id", controller.GetGroupDetails)
+		groups.POST("/:id/invites", controller.InviteMember)
 		groups.GET("/:id/transactions", controller.GetGroupTransactions)
 		groups.PUT("/:id", controller.UpdateGroup)
 		groups.GET("/:id/image", controller.GetGroupImage)

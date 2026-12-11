@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"split-udhar-apis/config"
+	"split-udhar-apis/middleware"
 	"split-udhar-apis/routes"
 	"split-udhar-apis/services"
 	"time"
@@ -37,13 +38,16 @@ func main() {
 	router.Use(cors.New(cors.Config{
 		AllowOriginFunc:  func(origin string) bool { return true },
 		AllowMethods:     []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization"},
+		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization", middleware.HeaderAPIVersion, "Accept-Version"},
+		ExposeHeaders:    []string{middleware.HeaderAPIVersion, middleware.HeaderDeprecation, middleware.HeaderAPILegacy},
 		AllowCredentials: true,
 	}))
 
 	router.GET("/", func(c *gin.Context) {
 		c.JSON(200, gin.H{
-			"message": "Split Udhar API Running",
+			"message":            "Split Udhar API Running",
+			"api_version":        middleware.CurrentAPIVersion,
+			"supported_versions": middleware.SupportedAPIVersions,
 		})
 	})
 

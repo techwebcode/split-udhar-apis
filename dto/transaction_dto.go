@@ -1,7 +1,9 @@
 package dto
 
 type CreateTransactionRequest struct {
-	Mobile      string  `json:"mobile" binding:"required,len=10,numeric"`
+	Mobile      string  `json:"mobile" binding:"required"`
+	CountryCode string  `json:"country_code"`
+	Region      string  `json:"region"`
 	ContactName string  `json:"contact_name" binding:"required,min=2,max=100"`
 	Amount      float64 `json:"amount" binding:"required,gt=0"`
 	Type        string  `json:"type" binding:"required,oneof=give receive"`

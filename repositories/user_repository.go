@@ -22,13 +22,26 @@ type UserRepository struct {
 	DB          *gorm.DB
 	cacheMu     sync.RWMutex
 	mobileCache map[string]cachedUserLookup
+	idCache     map[uint]cachedUserLookup
 }
 
 func NewUserRepository(db *gorm.DB) *UserRepository {
 	return &UserRepository{
 		DB:          db,
 		mobileCache: make(map[string]cachedUserLookup),
+		idCache:     make(map[uint]cachedUserLookup),
 	}
+}
+
+func (r *UserRepository) invalidateIDCache(userID uint) {
+	if r == nil || userID == 0 {
+		return
+	}
+	r.cacheMu.Lock()
+	if r.idCache != nil {
+		delete(r.idCache, userID)
+	}
+	r.cacheMu.Unlock()
 }
 
 func (r *UserRepository) invalidateMobileCache(mobiles ...string) {
@@ -82,13 +95,13 @@ func (r *UserRepository) GetByGoogleID(googleID string) (*models.User, error) {
 }
 
 func (r *UserRepository) GetByMobile(mobile string) (*models.User, error) {
-	variants := utils.MobileLookupVariants(mobile)
-	if len(variants) == 0 {
+	norm := utils.NormalizeMobile(mobile)
+	if norm == "" {
 		return nil, nil
 	}
 
 	var users []models.User
-	err := r.DB.Where("mobile IN ?", variants).Limit(1).Find(&users).Error
+	err := r.DB.Where("mobile = ?", norm).Limit(1).Find(&users).Error
 	if err != nil {
 		return nil, err
 	}
@@ -126,11 +139,12 @@ func (r *UserRepository) GetByMobiles(mobiles []string) (map[string]*models.User
 		if r.mobileCache != nil {
 			if entry, ok := r.mobileCache[key]; ok && now.Before(entry.expiresAt) {
 				if entry.user != nil {
-					if norm := utils.NormalizeMobile(entry.user.Mobile); norm != "" {
-						result[norm] = entry.user
+					copied := *entry.user
+					if norm := utils.NormalizeMobile(copied.Mobile); norm != "" {
+						result[norm] = &copied
 					}
-					result[entry.user.Mobile] = entry.user
-					result[trimmed] = entry.user
+					result[copied.Mobile] = &copied
+					result[trimmed] = &copied
 				}
 				continue
 			}
@@ -146,29 +160,33 @@ func (r *UserRepository) GetByMobiles(mobiles []string) (map[string]*models.User
 		return result, nil
 	}
 
-	variantSet := make(map[string]struct{}, len(uncachedMobiles)*4)
-	allVariants := make([]string, 0, len(uncachedMobiles)*4)
+	canonicalTargets := make([]string, 0, len(uncachedMobiles))
+	seenCanonical := make(map[string]struct{}, len(uncachedMobiles))
 	for _, m := range uncachedMobiles {
-		for _, v := range utils.MobileLookupVariants(m) {
-			if _, ok := variantSet[v]; !ok {
-				variantSet[v] = struct{}{}
-				allVariants = append(allVariants, v)
+		norm := utils.NormalizeMobile(m)
+		if norm == "" {
+			norm = strings.TrimSpace(m)
+		}
+		if norm != "" {
+			if _, ok := seenCanonical[norm]; !ok {
+				seenCanonical[norm] = struct{}{}
+				canonicalTargets = append(canonicalTargets, norm)
 			}
 		}
 	}
-	if len(allVariants) == 0 {
+	if len(canonicalTargets) == 0 {
 		return result, nil
 	}
 
-	fetchedByKey := make(map[string]*models.User, len(uncachedMobiles))
+	fetchedByKey := make(map[string]*models.User, len(canonicalTargets))
 	const batchSize = 500
-	for start := 0; start < len(allVariants); start += batchSize {
+	for start := 0; start < len(canonicalTargets); start += batchSize {
 		end := start + batchSize
-		if end > len(allVariants) {
-			end = len(allVariants)
+		if end > len(canonicalTargets) {
+			end = len(canonicalTargets)
 		}
 		var users []models.User
-		if err := r.DB.Select("id, mobile, full_name").Where("mobile IN ?", allVariants[start:end]).Find(&users).Error; err != nil {
+		if err := r.DB.Select("id, mobile, full_name, profile_image_key").Where("mobile IN ?", canonicalTargets[start:end]).Find(&users).Error; err != nil {
 			return nil, err
 		}
 		for i := range users {
@@ -207,9 +225,21 @@ func (r *UserRepository) GetByMobiles(mobiles []string) (map[string]*models.User
 		if u == nil {
 			u = fetchedByKey[raw]
 		}
-		r.mobileCache[key] = cachedUserLookup{
-			user:      u,
-			expiresAt: expiry,
+		if u != nil {
+			if _, exists := result[raw]; !exists {
+				uCopy := *u
+				result[raw] = &uCopy
+			}
+			cacheCopy := *u
+			r.mobileCache[key] = cachedUserLookup{
+				user:      &cacheCopy,
+				expiresAt: expiry,
+			}
+		} else {
+			r.mobileCache[key] = cachedUserLookup{
+				user:      nil,
+				expiresAt: expiry,
+			}
 		}
 	}
 	r.cacheMu.Unlock()
@@ -218,14 +248,34 @@ func (r *UserRepository) GetByMobiles(mobiles []string) (map[string]*models.User
 }
 
 func (r *UserRepository) Create(user *models.User) error {
+	if user != nil {
+		if norm := utils.NormalizeMobile(user.Mobile); norm != "" {
+			user.Mobile = norm
+		}
+	}
 	if err := r.DB.Create(user).Error; err != nil {
 		return err
 	}
 	r.invalidateMobileCache(user.Mobile)
+	r.invalidateIDCache(user.ID)
 	return nil
 }
 
 func (r *UserRepository) GetByID(id uint) (*models.User, error) {
+	if id == 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+
+	now := time.Now()
+	r.cacheMu.RLock()
+	if r.idCache != nil {
+		if entry, ok := r.idCache[id]; ok && now.Before(entry.expiresAt) && entry.user != nil {
+			copied := *entry.user
+			r.cacheMu.RUnlock()
+			return &copied, nil
+		}
+	}
+	r.cacheMu.RUnlock()
 
 	var user models.User
 
@@ -234,14 +284,54 @@ func (r *UserRepository) GetByID(id uint) (*models.User, error) {
 		return nil, err
 	}
 
+	cachedCopy := user
+	r.cacheMu.Lock()
+	if r.idCache == nil {
+		r.idCache = make(map[uint]cachedUserLookup)
+	} else if len(r.idCache) > maxMobileLookupCacheEntries {
+		pruneNow := time.Now()
+		for k, v := range r.idCache {
+			if !pruneNow.Before(v.expiresAt) {
+				delete(r.idCache, k)
+			}
+		}
+	}
+	r.idCache[id] = cachedUserLookup{
+		user:      &cachedCopy,
+		expiresAt: time.Now().Add(mobileLookupCacheTTL),
+	}
+	r.cacheMu.Unlock()
+
 	return &user, nil
 }
 
 func (r *UserRepository) Update(user *models.User) error {
+	if user != nil {
+		if norm := utils.NormalizeMobile(user.Mobile); norm != "" {
+			user.Mobile = norm
+		}
+	}
+	var oldMobile string
+	if user != nil && user.ID != 0 {
+		r.cacheMu.RLock()
+		if r.idCache != nil {
+			if entry, ok := r.idCache[user.ID]; ok && entry.user != nil {
+				oldMobile = entry.user.Mobile
+			}
+		}
+		r.cacheMu.RUnlock()
+		if oldMobile == "" {
+			var prev models.User
+			if err := r.DB.Select("mobile").Where("id = ?", user.ID).First(&prev).Error; err == nil {
+				oldMobile = prev.Mobile
+			}
+		}
+	}
 	if err := r.DB.Save(user).Error; err != nil {
 		return err
 	}
-	r.invalidateMobileCache(user.Mobile)
+	r.invalidateMobileCache(oldMobile, user.Mobile)
+	r.invalidateIDCache(user.ID)
 	return nil
 }
 
@@ -269,9 +359,14 @@ func (r *UserRepository) DeleteAccount(userID uint) error {
 		return err
 	}
 	r.invalidateMobileCache(user.Mobile)
+	r.invalidateIDCache(user.ID)
 	return nil
 }
 
 func (r *UserRepository) UpdateProfileImageKey(userID uint, key string) error {
-	return r.DB.Model(&models.User{}).Where("id = ?", userID).Update("profile_image_key", key).Error
+	if err := r.DB.Model(&models.User{}).Where("id = ?", userID).Update("profile_image_key", key).Error; err != nil {
+		return err
+	}
+	r.invalidateIDCache(userID)
+	return nil
 }

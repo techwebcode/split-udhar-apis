@@ -255,34 +255,71 @@ func (s *GroupService) applyExpenseBalances(
 	return s.persistDeltas(repos, groupID, expenseBalanceDeltas(payerMobile, splitMobiles, amount, sign))
 }
 
+func lookupUserFromBatch(regUsers map[string]*models.User, rawMobile string) *models.User {
+	if len(regUsers) == 0 || rawMobile == "" {
+		return nil
+	}
+	if clean := utils.NormalizeMobile(rawMobile); clean != "" {
+		if u := regUsers[clean]; u != nil {
+			return u
+		}
+	}
+	return regUsers[rawMobile]
+}
+
 func (s *GroupService) CreateGroup(creatorMobile string, req dto.CreateGroupRequest) (*models.Group, error) {
+	normCreator := utils.NormalizeMobile(creatorMobile)
+	if normCreator == "" {
+		normCreator = creatorMobile
+	}
+
+	type parsedMember struct {
+		mobile string
+		name   string
+	}
+	seenMembers := map[string]bool{normCreator: true}
+	parsedMembers := make([]parsedMember, 0, len(req.Members))
+	lookupMobiles := make([]string, 0, len(req.Members)+1)
+	if normCreator != "" {
+		lookupMobiles = append(lookupMobiles, normCreator)
+	}
+
+	for _, m := range req.Members {
+		cleanMobile, mErr := utils.NormalizeToE164(m.Mobile, firstRegionHint(m.Region, m.CountryCode))
+		if mErr != nil {
+			return nil, fmt.Errorf("invalid mobile number for member %q: %w", m.Mobile, mErr)
+		}
+		if utils.SameMobile(cleanMobile, normCreator) || seenMembers[cleanMobile] {
+			continue
+		}
+		seenMembers[cleanMobile] = true
+		parsedMembers = append(parsedMembers, parsedMember{mobile: cleanMobile, name: m.Name})
+		lookupMobiles = append(lookupMobiles, cleanMobile)
+	}
+
+	// Single batch user lookup for creator + all candidate members (eliminates N+1 queries).
+	regUsers, _ := s.userRepo.GetByMobiles(lookupMobiles)
+
 	creatorName := "Creator"
 	var creatorID *uint
-	creatorUser, err := s.userRepo.GetByMobile(creatorMobile)
-	if err == nil && creatorUser != nil {
+	if creatorUser := lookupUserFromBatch(regUsers, normCreator); creatorUser != nil {
 		creatorID = &creatorUser.ID
 		creatorName = creatorUser.FullName
 	}
 
-	members := []models.GroupMember{
-		{
-			UserID:     creatorID,
-			UserMobile: creatorMobile,
-			UserName:   creatorName,
-			Balance:    0,
-		},
-	}
+	members := make([]models.GroupMember, 0, len(parsedMembers)+1)
+	members = append(members, models.GroupMember{
+		UserID:     creatorID,
+		UserMobile: normCreator,
+		UserName:   creatorName,
+		Balance:    0,
+	})
 
-	// Add additional members
-	for _, m := range req.Members {
-		if utils.SameMobile(m.Mobile, creatorMobile) {
-			continue
-		}
-		cleanMobile := utils.NormalizeMobile(m.Mobile)
-		u, err := s.userRepo.GetByMobile(cleanMobile)
+	for _, pm := range parsedMembers {
+		u := lookupUserFromBatch(regUsers, pm.mobile)
 		var memberUserID *uint
 		var memberName string
-		if err == nil && u != nil && u.ID > 0 {
+		if u != nil && u.ID > 0 {
 			// Rule 1: REGISTERED SPLITUDHAR USER
 			// Use user's SplitUdhar user_id and profile/display name from database.
 			// Never use the local phone Contact name as the canonical name.
@@ -294,17 +331,17 @@ func (s *GroupService) CreateGroup(creatorMobile string, req dto.CreateGroupRequ
 			// If no name exists, show mobile number.
 			// Keep user_id = null until they register.
 			memberUserID = nil
-			trimmedName := strings.TrimSpace(m.Name)
+			trimmedName := strings.TrimSpace(pm.name)
 			if trimmedName != "" && trimmedName != "Member" {
 				memberName = trimmedName
 			} else {
-				memberName = m.Mobile
+				memberName = pm.mobile
 			}
 		}
 
 		members = append(members, models.GroupMember{
 			UserID:     memberUserID,
-			UserMobile: m.Mobile,
+			UserMobile: pm.mobile,
 			UserName:   memberName,
 			Balance:    0,
 		})
@@ -313,14 +350,15 @@ func (s *GroupService) CreateGroup(creatorMobile string, req dto.CreateGroupRequ
 	group := models.Group{
 		Name:        req.Name,
 		Description: req.Description,
-		CreatedBy:   creatorMobile,
+		CreatedBy:   normCreator,
 		Members:     members,
+		Expenses:    []models.GroupExpense{},
 	}
 
-	err = s.groupRepo.Create(&group)
-	if err != nil {
+	if err := s.groupRepo.Create(&group); err != nil {
 		return nil, err
 	}
+	s.populateGroupImageURLs(&group, regUsers)
 
 	// Dispatch FCM push notifications to all added group members except creator
 	go func() {
@@ -355,44 +393,52 @@ func (s *GroupService) GetUserGroups(userMobile string) ([]models.Group, error) 
 		return nil, err
 	}
 
-	unlinkedMobiles := make([]string, 0)
+	// Collect all unique member mobiles once across all groups so linking and
+	// avatar hydration execute in a single batch query instead of N+1 scans.
+	uniqueMobiles := make([]string, 0)
+	seenMobiles := make(map[string]struct{})
 	for gIdx := range groups {
-		s.populateGroupImageURL(&groups[gIdx])
 		for mIdx := range groups[gIdx].Members {
-			m := &groups[gIdx].Members[mIdx]
-			if m.UserID == nil && m.UserMobile != "" {
-				unlinkedMobiles = append(unlinkedMobiles, m.UserMobile)
+			rawMob := groups[gIdx].Members[mIdx].UserMobile
+			if rawMob == "" {
+				continue
+			}
+			key := utils.NormalizeMobile(rawMob)
+			if key == "" {
+				key = rawMob
+			}
+			if _, ok := seenMobiles[key]; !ok {
+				seenMobiles[key] = struct{}{}
+				uniqueMobiles = append(uniqueMobiles, rawMob)
 			}
 		}
 	}
 
-	if len(unlinkedMobiles) > 0 {
-		regUsers, err := s.userRepo.GetByMobiles(unlinkedMobiles)
-		if err == nil && len(regUsers) > 0 {
-			for gIdx := range groups {
-				for mIdx := range groups[gIdx].Members {
-					m := &groups[gIdx].Members[mIdx]
-					if m.UserID != nil {
-						continue
-					}
-					cleanMob := utils.NormalizeMobile(m.UserMobile)
-					regUser := regUsers[cleanMob]
-					if regUser == nil {
-						regUser = regUsers[m.UserMobile]
-					}
-					if regUser != nil && regUser.ID > 0 {
-						m.UserID = &regUser.ID
-						m.UserName = regUser.FullName
-						_ = s.db.Model(&models.GroupMember{}).
-							Where("id = ?", m.ID).
-							Updates(map[string]interface{}{
-								"user_id":   m.UserID,
-								"user_name": m.UserName,
-							}).Error
-					}
+	var regUsers map[string]*models.User
+	if len(uniqueMobiles) > 0 {
+		regUsers, _ = s.userRepo.GetByMobiles(uniqueMobiles)
+	}
+
+	for gIdx := range groups {
+		if len(regUsers) > 0 {
+			for mIdx := range groups[gIdx].Members {
+				m := &groups[gIdx].Members[mIdx]
+				if m.UserID != nil {
+					continue
+				}
+				if regUser := lookupUserFromBatch(regUsers, m.UserMobile); regUser != nil && regUser.ID > 0 {
+					m.UserID = &regUser.ID
+					m.UserName = regUser.FullName
+					_ = s.db.Model(&models.GroupMember{}).
+						Where("id = ?", m.ID).
+						Updates(map[string]interface{}{
+							"user_id":   m.UserID,
+							"user_name": m.UserName,
+						}).Error
 				}
 			}
 		}
+		s.populateGroupImageURLs(&groups[gIdx], regUsers)
 	}
 
 	return groups, nil
@@ -403,7 +449,10 @@ func (s *GroupService) GetGroupDetails(groupID uint, userMobile string) (*models
 	if err != nil {
 		return nil, err
 	}
+	return s.finalizeGroupDetails(group, userMobile)
+}
 
+func (s *GroupService) finalizeGroupDetails(group *models.Group, userMobile string) (*models.Group, error) {
 	if !isGroupMember(group, userMobile) {
 		return nil, errors.New("unauthorized access to group")
 	}
@@ -412,8 +461,8 @@ func (s *GroupService) GetGroupDetails(groupID uint, userMobile string) (*models
 		group.IsArchived = true
 	}
 
-	// Self-healing / synchronization check:
-	// Resolve all group member mobiles in one indexed batch query instead of N+1 scans.
+	// Resolve all group member mobiles in one batch query for both syncing and
+	// member avatar URL hydration without triggering per-member queries.
 	memberMobiles := make([]string, 0, len(group.Members))
 	for i := range group.Members {
 		if group.Members[i].UserMobile != "" {
@@ -424,12 +473,7 @@ func (s *GroupService) GetGroupDetails(groupID uint, userMobile string) (*models
 
 	for i := range group.Members {
 		m := &group.Members[i]
-		cleanMob := utils.NormalizeMobile(m.UserMobile)
-		regUser := regUsers[cleanMob]
-		if regUser == nil {
-			regUser = regUsers[m.UserMobile]
-		}
-		if regUser != nil && regUser.ID > 0 {
+		if regUser := lookupUserFromBatch(regUsers, m.UserMobile); regUser != nil && regUser.ID > 0 {
 			needsUpdate := false
 			if m.UserID == nil || *m.UserID != regUser.ID {
 				m.UserID = &regUser.ID
@@ -450,12 +494,15 @@ func (s *GroupService) GetGroupDetails(groupID uint, userMobile string) (*models
 		}
 	}
 
-	s.populateGroupImageURL(group)
+	s.populateGroupImageURLs(group, regUsers)
+	if group.Expenses == nil {
+		group.Expenses = []models.GroupExpense{}
+	}
 	return group, nil
 }
 
 func (s *GroupService) AddMember(groupID uint, requesterMobile string, memberReq dto.GroupMemberReq) error {
-	group, err := s.groupRepo.GetByID(groupID)
+	group, err := s.groupRepo.GetGroupMetaByID(groupID)
 	if err != nil {
 		return err
 	}
@@ -465,14 +512,18 @@ func (s *GroupService) AddMember(groupID uint, requesterMobile string, memberReq
 		return errors.New("only the group owner can add members to this group")
 	}
 
+	cleanMobile, mErr := utils.NormalizeToE164(memberReq.Mobile, firstRegionHint(memberReq.Region, memberReq.CountryCode))
+	if mErr != nil {
+		return mErr
+	}
+
 	// Check if already a member
 	for _, m := range group.Members {
-		if utils.SameMobile(m.UserMobile, memberReq.Mobile) {
+		if utils.SameMobile(m.UserMobile, cleanMobile) {
 			return errors.New("user is already a member of this group")
 		}
 	}
 
-	cleanMobile := utils.NormalizeMobile(memberReq.Mobile)
 	u, err := s.userRepo.GetByMobile(cleanMobile)
 	var memberUserID *uint
 	var memberName string
@@ -487,14 +538,14 @@ func (s *GroupService) AddMember(groupID uint, requesterMobile string, memberReq
 		if trimmedName != "" && trimmedName != "Member" {
 			memberName = trimmedName
 		} else {
-			memberName = memberReq.Mobile
+			memberName = cleanMobile
 		}
 	}
 
 	member := models.GroupMember{
 		GroupID:    groupID,
 		UserID:     memberUserID,
-		UserMobile: memberReq.Mobile,
+		UserMobile: cleanMobile,
 		UserName:   memberName,
 		Balance:    0,
 	}
@@ -519,15 +570,15 @@ func (s *GroupService) AddMember(groupID uint, requesterMobile string, memberReq
 			"group_name": group.Name,
 		}
 
-		idempotencyKey := fmt.Sprintf("grp_%d_member_%s", groupID, utils.NormalizeMobile(memberReq.Mobile))
-		_, _ = s.dispatcher.EnqueueNotification(idempotencyKey, "user", []string{memberReq.Mobile}, title, body, data)
+		idempotencyKey := fmt.Sprintf("grp_%d_member_%s", groupID, cleanMobile)
+		_, _ = s.dispatcher.EnqueueNotification(idempotencyKey, "user", []string{cleanMobile}, title, body, data)
 	}()
 
 	return nil
 }
 
 func (s *GroupService) RemoveMember(groupID uint, requesterMobile string, targetMobile string) error {
-	group, err := s.groupRepo.GetByID(groupID)
+	group, err := s.groupRepo.GetGroupMetaByID(groupID)
 	if err != nil {
 		return err
 	}
@@ -556,7 +607,7 @@ func (s *GroupService) RemoveMember(groupID uint, requesterMobile string, target
 }
 
 func (s *GroupService) AddGroupExpense(groupID uint, userMobile string, req dto.AddGroupExpenseRequest) error {
-	group, err := s.groupRepo.GetByID(groupID)
+	group, err := s.groupRepo.GetGroupMetaByID(groupID)
 	if err != nil {
 		return err
 	}
@@ -643,21 +694,29 @@ func (s *GroupService) AddGroupExpense(groupID uint, userMobile string, req dto.
 	// Dispatch FCM push notifications to all group members except creator
 	go func() {
 		creatorName := userMobile
-		creatorUser, err := s.userRepo.GetByMobile(userMobile)
-		if err == nil && creatorUser != nil && creatorUser.FullName != "" {
-			creatorName = creatorUser.FullName
+		currencyCode := ""
+		if utils.SameMobile(payerMobile, userMobile) && payerUser != nil {
+			if payerUser.FullName != "" {
+				creatorName = payerUser.FullName
+			}
+			currencyCode = payerUser.PreferredCurrency
+		} else if creatorUser, err := s.userRepo.GetByMobile(userMobile); err == nil && creatorUser != nil {
+			if creatorUser.FullName != "" {
+				creatorName = creatorUser.FullName
+			}
+			currencyCode = creatorUser.PreferredCurrency
 		}
 
 		var recipientMobiles []string
 		for _, m := range group.Members {
-			if m.UserMobile != userMobile {
+			if !utils.SameMobile(m.UserMobile, userMobile) {
 				recipientMobiles = append(recipientMobiles, m.UserMobile)
 			}
 		}
 
 		if len(recipientMobiles) > 0 {
 			title := "New Group Expense"
-			body := fmt.Sprintf("%s added ₹%.0f in %s", creatorName, req.Amount, group.Name)
+			body := fmt.Sprintf("%s added %s in %s", creatorName, utils.FormatCurrencyAmount(currencyCode, req.Amount), group.Name)
 
 			data := map[string]string{
 				"type":        "group",
@@ -676,7 +735,7 @@ func (s *GroupService) AddGroupExpense(groupID uint, userMobile string, req dto.
 }
 
 func (s *GroupService) DeleteGroup(groupID uint, userMobile string) error {
-	group, err := s.groupRepo.GetByID(groupID)
+	group, err := s.groupRepo.GetGroupMetaByID(groupID)
 	if err != nil {
 		return err
 	}
@@ -699,7 +758,7 @@ func (s *GroupService) DeleteGroup(groupID uint, userMobile string) error {
 }
 
 func (s *GroupService) SettleGroup(groupID uint, userMobile string, req dto.SettleGroupRequest) error {
-	group, err := s.groupRepo.GetByID(groupID)
+	group, err := s.groupRepo.GetGroupMetaByID(groupID)
 	if err != nil {
 		return err
 	}
@@ -786,19 +845,23 @@ func (s *GroupService) SettleGroup(groupID uint, userMobile string, req dto.Sett
 	// Dispatch FCM notification for Settlement asynchronously
 	go func() {
 		settlerName := userMobile
+		currencyCode := ""
 		settlerUser, err := s.userRepo.GetByMobile(userMobile)
-		if err == nil && settlerUser != nil && settlerUser.FullName != "" {
-			settlerName = settlerUser.FullName
+		if err == nil && settlerUser != nil {
+			if settlerUser.FullName != "" {
+				settlerName = settlerUser.FullName
+			}
+			currencyCode = settlerUser.PreferredCurrency
 		}
 
 		targetMobile := receiverMobile
-		if targetMobile == userMobile {
+		if utils.SameMobile(targetMobile, userMobile) {
 			targetMobile = payerMobile
 		}
 
-		if targetMobile != "" && targetMobile != userMobile {
+		if targetMobile != "" && !utils.SameMobile(targetMobile, userMobile) {
 			title := "Settlement"
-			body := fmt.Sprintf("%s settled ₹%.0f", settlerName, req.Amount)
+			body := fmt.Sprintf("%s settled %s", settlerName, utils.FormatCurrencyAmount(currencyCode, req.Amount))
 
 			data := map[string]string{
 				"type":       "settlement",
@@ -816,7 +879,7 @@ func (s *GroupService) SettleGroup(groupID uint, userMobile string, req dto.Sett
 }
 
 func (s *GroupService) DeleteGroupExpense(groupID uint, expenseID uint, userMobile string) error {
-	group, err := s.groupRepo.GetByID(groupID)
+	group, err := s.groupRepo.GetGroupMetaByID(groupID)
 	if err != nil {
 		return err
 	}
@@ -857,7 +920,7 @@ func (s *GroupService) DeleteGroupExpense(groupID uint, expenseID uint, userMobi
 }
 
 func (s *GroupService) UpdateGroupExpense(groupID uint, expenseID uint, userMobile string, req dto.UpdateGroupExpenseRequest) error {
-	group, err := s.groupRepo.GetByID(groupID)
+	group, err := s.groupRepo.GetGroupMetaByID(groupID)
 	if err != nil {
 		return err
 	}
@@ -1087,7 +1150,7 @@ func (s *GroupService) RecomputeGroupBalances(apply bool) (*GroupRecomputeReport
 }
 
 func (s *GroupService) UpdateGroup(groupID uint, userMobile string, req dto.UpdateGroupRequest) error {
-	group, err := s.groupRepo.GetByID(groupID)
+	group, err := s.groupRepo.GetGroupMetaByID(groupID)
 	if err != nil {
 		return errors.New("group not found")
 	}
@@ -1109,29 +1172,27 @@ func (s *GroupService) SetStorage(st storage.ImageStorageService) {
 	s.storage = st
 }
 
-func (s *GroupService) populateGroupImageURL(group *models.Group) {
+func (s *GroupService) populateGroupImageURLs(group *models.Group, regUsers map[string]*models.User) {
 	if group == nil {
 		return
 	}
 	if group.GroupImageKey != "" && s.storage != nil {
 		group.GroupImageURL = s.storage.GetURL(group.GroupImageKey)
 	}
+	if s.storage == nil || len(regUsers) == 0 {
+		return
+	}
 	for i := range group.Members {
 		m := &group.Members[i]
-		cleanMob := utils.NormalizeMobile(m.UserMobile)
-		if cleanMob != "" {
-			if regUser, err := s.userRepo.GetByMobile(cleanMob); err == nil && regUser != nil {
-				if regUser.ProfileImageKey != "" && s.storage != nil {
-					m.ProfileImageKey = regUser.ProfileImageKey
-					m.ProfileImageURL = s.storage.GetURL(regUser.ProfileImageKey)
-				}
-			}
+		if regUser := lookupUserFromBatch(regUsers, m.UserMobile); regUser != nil && regUser.ProfileImageKey != "" {
+			m.ProfileImageKey = regUser.ProfileImageKey
+			m.ProfileImageURL = s.storage.GetURL(regUser.ProfileImageKey)
 		}
 	}
 }
 
 func (s *GroupService) GetGroupImage(groupID uint, userMobile string) (*dto.GroupImageResponse, error) {
-	group, err := s.groupRepo.GetByID(groupID)
+	group, err := s.groupRepo.GetGroupMetaByID(groupID)
 	if err != nil {
 		return nil, errors.New("group not found")
 	}
@@ -1152,7 +1213,7 @@ func (s *GroupService) GetGroupImage(groupID uint, userMobile string) (*dto.Grou
 }
 
 func (s *GroupService) UploadGroupImage(ctx context.Context, groupID uint, userMobile string, fileData []byte) (*dto.GroupImageResponse, error) {
-	group, err := s.groupRepo.GetByID(groupID)
+	group, err := s.groupRepo.GetGroupMetaByID(groupID)
 	if err != nil {
 		return nil, errors.New("group not found")
 	}
@@ -1198,7 +1259,7 @@ func (s *GroupService) UploadGroupImage(ctx context.Context, groupID uint, userM
 }
 
 func (s *GroupService) RemoveGroupImage(ctx context.Context, groupID uint, userMobile string) error {
-	group, err := s.groupRepo.GetByID(groupID)
+	group, err := s.groupRepo.GetGroupMetaByID(groupID)
 	if err != nil {
 		return errors.New("group not found")
 	}
@@ -1490,4 +1551,239 @@ func decodeGroupExpenseCursor(
 	}
 
 	return nil
+}
+
+// InviteMember creates a pending group invitation for a peer identified by phone number or email.
+func (s *GroupService) InviteMember(
+	groupID uint,
+	requesterMobile string,
+	req dto.GroupInviteRequest,
+) (*models.GroupInvite, error) {
+	group, err := s.groupRepo.GetGroupMetaByID(groupID)
+	if err != nil {
+		return nil, err
+	}
+	if !isGroupMember(group, requesterMobile) {
+		return nil, errors.New("only group members can send invitations")
+	}
+
+	rawMobile := strings.TrimSpace(req.Mobile)
+	rawEmail := strings.ToLower(strings.TrimSpace(req.Email))
+	var normMobile string
+	if rawMobile != "" {
+		parsedMobile, mErr := utils.NormalizeToE164(rawMobile, firstRegionHint(req.Region, req.CountryCode))
+		if mErr != nil {
+			return nil, mErr
+		}
+		normMobile = parsedMobile
+	}
+	if normMobile == "" && rawEmail == "" {
+		return nil, errors.New("phone number or email is required")
+	}
+
+	var targetUser *models.User
+	if normMobile != "" {
+		if u, uErr := s.userRepo.GetByMobile(normMobile); uErr == nil && u != nil {
+			targetUser = u
+		}
+	} else if rawEmail != "" {
+		if u, uErr := s.userRepo.GetByEmail(rawEmail); uErr == nil && u != nil {
+			targetUser = u
+			if m := utils.NormalizeMobile(u.Mobile); m != "" {
+				normMobile = m
+			}
+		}
+	}
+
+	for _, m := range group.Members {
+		if normMobile != "" && utils.SameMobile(m.UserMobile, normMobile) {
+			return nil, errors.New("user is already a member of this group")
+		}
+	}
+
+	var existing models.GroupInvite
+	dupQuery := s.db.Where("group_id = ? AND status = ?", groupID, models.GroupInviteStatusPending)
+	if normMobile != "" && rawEmail != "" {
+		dupQuery = dupQuery.Where("invitee_mobile = ? OR LOWER(invitee_email) = ?", normMobile, rawEmail)
+	} else if normMobile != "" {
+		dupQuery = dupQuery.Where("invitee_mobile = ?", normMobile)
+	} else {
+		dupQuery = dupQuery.Where("LOWER(invitee_email) = ?", rawEmail)
+	}
+	if err := dupQuery.First(&existing).Error; err == nil && existing.ID > 0 {
+		return &existing, nil
+	}
+
+	inviterName := requesterMobile
+	if inviter, uErr := s.userRepo.GetByMobile(requesterMobile); uErr == nil && inviter != nil && strings.TrimSpace(inviter.FullName) != "" {
+		inviterName = strings.TrimSpace(inviter.FullName)
+	}
+
+	invitedVia := "phone"
+	if rawMobile == "" {
+		invitedVia = "email"
+	}
+
+	invite := models.GroupInvite{
+		GroupID:       groupID,
+		GroupName:     group.Name,
+		InviterMobile: utils.NormalizeMobile(requesterMobile),
+		InviterName:   inviterName,
+		InviteeMobile: normMobile,
+		InviteeEmail:  rawEmail,
+		InvitedVia:    invitedVia,
+		Status:        models.GroupInviteStatusPending,
+	}
+	if invite.InviterMobile == "" {
+		invite.InviterMobile = requesterMobile
+	}
+
+	if err := s.db.Create(&invite).Error; err != nil {
+		return nil, err
+	}
+
+	notifyMobile := normMobile
+	if notifyMobile == "" && targetUser != nil {
+		notifyMobile = utils.NormalizeMobile(targetUser.Mobile)
+	}
+	if notifyMobile != "" && s.dispatcher != nil {
+		go func() {
+			title := "Group Invitation"
+			body := fmt.Sprintf("%s invited you to join %s.", inviterName, group.Name)
+			data := map[string]string{
+				"type":       "group_invite",
+				"invite_id":  fmt.Sprintf("%d", invite.ID),
+				"group_id":   fmt.Sprintf("%d", groupID),
+				"group_name": group.Name,
+			}
+			key := fmt.Sprintf("grp_%d_invite_%d", groupID, invite.ID)
+			_, _ = s.dispatcher.EnqueueNotification(key, "user", []string{notifyMobile}, title, body, data)
+		}()
+	}
+
+	return &invite, nil
+}
+
+// GetPendingInvites returns pending group invites matching the user's mobile or email.
+func (s *GroupService) GetPendingInvites(userMobile string) ([]models.GroupInvite, error) {
+	normMobile := utils.NormalizeMobile(userMobile)
+	userEmail := ""
+	if u, err := s.userRepo.GetByMobile(normMobile); err == nil && u != nil {
+		userEmail = strings.ToLower(strings.TrimSpace(u.Email))
+	}
+
+	if normMobile == "" && userEmail == "" {
+		return []models.GroupInvite{}, nil
+	}
+
+	query := s.db.Model(&models.GroupInvite{}).Where("status = ?", models.GroupInviteStatusPending)
+	if normMobile != "" && userEmail != "" {
+		query = query.Where("invitee_mobile = ? OR LOWER(invitee_email) = ?", normMobile, userEmail)
+	} else if normMobile != "" {
+		query = query.Where("invitee_mobile = ?", normMobile)
+	} else {
+		query = query.Where("LOWER(invitee_email) = ?", userEmail)
+	}
+
+	var invites []models.GroupInvite
+	if err := query.Order("created_at DESC").Find(&invites).Error; err != nil {
+		return nil, err
+	}
+	return invites, nil
+}
+
+func (s *GroupService) inviteMatchesUser(invite *models.GroupInvite, userMobile string) (bool, *models.User) {
+	if invite == nil {
+		return false, nil
+	}
+	if invite.InviteeMobile != "" && utils.SameMobile(invite.InviteeMobile, userMobile) {
+		return true, nil
+	}
+	if invite.InviteeEmail != "" {
+		if u, err := s.userRepo.GetByMobile(userMobile); err == nil && u != nil {
+			return strings.EqualFold(strings.TrimSpace(u.Email), strings.TrimSpace(invite.InviteeEmail)), u
+		}
+	}
+	return false, nil
+}
+
+// AcceptInvite marks a pending invite as accepted and joins the user into the group.
+func (s *GroupService) AcceptInvite(inviteID uint, userMobile string) (*models.Group, error) {
+	var invite models.GroupInvite
+	if err := s.db.First(&invite, inviteID).Error; err != nil {
+		return nil, errors.New("invitation not found")
+	}
+	matched, matchedUser := s.inviteMatchesUser(&invite, userMobile)
+	if !matched {
+		return nil, errors.New("unauthorized to accept this invitation")
+	}
+	if invite.Status == models.GroupInviteStatusDeclined {
+		return nil, errors.New("invitation has already been declined")
+	}
+
+	group, err := s.groupRepo.GetGroupMetaByID(invite.GroupID)
+	if err != nil {
+		return nil, err
+	}
+
+	alreadyMember := isGroupMember(group, userMobile)
+	if !alreadyMember {
+		cleanMobile := utils.NormalizeMobile(userMobile)
+		if cleanMobile == "" {
+			cleanMobile = userMobile
+		}
+		memberName := cleanMobile
+		var memberUserID *uint
+		u := matchedUser
+		if u == nil {
+			if fetched, uErr := s.userRepo.GetByMobile(cleanMobile); uErr == nil && fetched != nil {
+				u = fetched
+			}
+		}
+		if u != nil && u.ID > 0 {
+			memberUserID = &u.ID
+			if strings.TrimSpace(u.FullName) != "" {
+				memberName = strings.TrimSpace(u.FullName)
+			}
+		}
+		member := models.GroupMember{
+			GroupID:    invite.GroupID,
+			UserID:     memberUserID,
+			UserMobile: cleanMobile,
+			UserName:   memberName,
+			Balance:    0,
+		}
+		if err := s.groupRepo.AddMember(&member); err != nil {
+			return nil, err
+		}
+		group.Members = append(group.Members, member)
+	}
+
+	if invite.Status != models.GroupInviteStatusAccepted {
+		if err := s.db.Model(&invite).Update("status", models.GroupInviteStatusAccepted).Error; err != nil {
+			return nil, err
+		}
+	}
+
+	expenses, err := s.groupRepo.GetRecentExpensesByGroupID(
+		invite.GroupID,
+		repositories.DefaultGroupDetailsExpenseLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	group.Expenses = expenses
+	return s.finalizeGroupDetails(group, userMobile)
+}
+
+// DeclineInvite marks a pending invite as declined without adding the user to the group.
+func (s *GroupService) DeclineInvite(inviteID uint, userMobile string) error {
+	var invite models.GroupInvite
+	if err := s.db.First(&invite, inviteID).Error; err != nil {
+		return errors.New("invitation not found")
+	}
+	if matched, _ := s.inviteMatchesUser(&invite, userMobile); !matched {
+		return errors.New("unauthorized to decline this invitation")
+	}
+	return s.db.Model(&invite).Update("status", models.GroupInviteStatusDeclined).Error
 }

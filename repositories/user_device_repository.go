@@ -29,6 +29,9 @@ func (r *UserDeviceRepository) SaveToken(device *models.UserDevice) error {
 		return errors.New("authenticated user_id is required")
 	}
 
+	if norm := utils.NormalizeMobile(device.Mobile); norm != "" {
+		device.Mobile = norm
+	}
 	now := time.Now()
 	device.UpdatedAt = now
 
@@ -102,24 +105,20 @@ func (r *UserDeviceRepository) GetTokensByMobile(mobile string, userID uint) ([]
 	}
 
 	cleanMobile := utils.NormalizeMobile(mobile)
-	// Guard against short or ambiguous numbers (e.g. "123", "0")
-	if len(cleanMobile) < 10 {
+	if cleanMobile == "" || len(cleanMobile) < 7 {
 		return []string{}, nil
 	}
 
-	searchMobiles := []string{cleanMobile, "+91" + cleanMobile, "0" + cleanMobile}
-
 	var tokens []string
 	err := r.db.Model(&models.UserDevice{}).
-		Where("deleted_at IS NULL AND mobile IN ? AND fcm_token IS NOT NULL AND fcm_token <> ''", searchMobiles).
+		Where("deleted_at IS NULL AND mobile = ? AND fcm_token IS NOT NULL AND fcm_token <> ''", cleanMobile).
 		Distinct("fcm_token").
 		Pluck("fcm_token", &tokens).Error
 
 	return tokens, err
 }
 
-// GetTokensByMobiles retrieves tokens for multiple mobile numbers, matching all canonical formats.
-// Silently ignores empty, invalid, or sub-10-digit numbers to prevent ambiguous matching.
+// GetTokensByMobiles retrieves tokens for multiple mobile numbers using exact canonical E.164 values.
 func (r *UserDeviceRepository) GetTokensByMobiles(mobiles []string) ([]string, error) {
 	if len(mobiles) == 0 {
 		return []string{}, nil
@@ -128,11 +127,8 @@ func (r *UserDeviceRepository) GetTokensByMobiles(mobiles []string) ([]string, e
 	mobileSet := make(map[string]bool)
 	for _, m := range mobiles {
 		if m != "" {
-			norm := utils.NormalizeMobile(m)
-			if len(norm) == 10 {
+			if norm := utils.NormalizeMobile(m); norm != "" && len(norm) >= 7 {
 				mobileSet[norm] = true
-				mobileSet["+91"+norm] = true
-				mobileSet["0"+norm] = true
 			}
 		}
 	}
